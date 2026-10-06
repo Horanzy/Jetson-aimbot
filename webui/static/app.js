@@ -706,7 +706,7 @@ async function saveProfile(silent) {
   //   不然"部分写回"会被一句"已保存"盖住; 静默保存 (【启动】内部那次) 也照说, 它不是闲聊
   const rej = r.rejected || [];
   if (rej.length) {
-    toast("未写入脚本的项: " + rej.map(x => ` ()`).join("; "), "err");
+    toast("未写入脚本的项: " + rej.map(x => `${x.key} (${x.reason})`).join("; "), "err");
   }
   // 脚本是唯一事实源: 保存 = 服务端已写回脚本; 拉回最新扫描并回读刷新表单 (显示规范值)
   try { S.state.scan = await api("/api/scan", { method: "POST" }); } catch (e) { /* 下次对齐 */ }

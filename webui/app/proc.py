@@ -347,7 +347,7 @@ class InstanceManager:
                 self.steps = [{"name": n, "status": "pending", "detail": "", "ms": 0}
                               for n in STEP_NAMES]
                 self._append_log("════ 启动 %s (%s) ════" % (display_name, profile))
-                self._append_log("  + cmd_string(wrapped_argv(argv)))
+                self._append_log("$ " + cmd_string(wrapped_argv(argv)))
             threading.Thread(target=self._run, args=(root, argv), daemon=True).start()
         return True, ""
 
