@@ -115,8 +115,10 @@ git push ssh://xiaoming10086@192.168.0.106/home/xiaoming10086/aimbot HEAD:refs/h
 ssh xiaoming10086@192.168.0.106 'git -C ~/aimbot reset --hard deploy && git -C ~/aimbot branch -D deploy'
 ```
 
-  `engine/`, `onnx/`, `dataset/` and the private game scripts (`scripts/game/*.sh` beyond the
-  template) are untracked and survive the reset — models and collected data never ride the push.
+  `engine/`, `onnx/`, `dataset/`, the private game scripts (`scripts/game/*.sh` beyond the
+  template), the panel's runtime state (`webui/data/`) and its virtualenv (`webui/venv/` — the
+  systemd unit's `ExecStart` points into it) are untracked and survive the reset — models, data
+  and the panel's identity never ride the push.
 - This machine has no TRT/GStreamer and **cannot compile or verify**. After edits, push to the
   board and run `scripts/compile.sh` there (over ssh); never claim anything was verified from
   the mirror alone.
