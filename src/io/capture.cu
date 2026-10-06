@@ -108,7 +108,8 @@ void ai_thread(std::string model_path, int target_cls,
         "! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false";
 
     cv::VideoCapture cap;
-    cap.open(preview?full_pipe:crop_pipe, cv::CAP_GSTREAMER);
+    const std::string pipe_str = preview ? full_pipe : crop_pipe;
+    cap.open(pipe_str, cv::CAP_GSTREAMER);
     if (!cap.isOpened()) { std::cerr<<"无法打开摄像头\n"; global_running=false; return; }
     if (preview) cv::namedWindow("Aimbot",cv::WINDOW_AUTOSIZE);
     std::cout<<"✅ AI 线程已启动 ("<<cam_fps<<" fps, "<<cam_dev<<")\n";
@@ -141,8 +142,31 @@ void ai_thread(std::string model_path, int target_cls,
 
     while (global_running) {
         if (!cap.read(frame)) {
-            if (++read_fails>30) { std::cerr<<"AI: 采集卡断开\n"; global_running=false; break; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
+            // 读失败分两档。零星失败 (偶发 EIO/一帧超时) 等 30 拍 (150ms) 自愈即过;
+            //   连续失败 = 流停了 (拔卡/换模/驱动丢流): 采集卡是外部条件, 不是本进程的
+            //   配置错误 —— 只有活着的进程才能在画面回来的那一刻接着干, 故整段重建
+            //   管道并按 1s 节拍重试 (与手柄读取线程的掉线自愈同一纪律), 绝不因此带停
+            //   整个固件。重建期目标状态自然过期, 恢复后首帧检测经既有 TRACK_JUMP_GATE
+            //   重锁; 标定轮若在重建期, 以"不可测"失败收场, 由它自己的状态机裁决。
+            if (++read_fails <= 30) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            if (cap.isOpened()) cap.release();
+            std::cerr<<"⚠ AI: 采集流中断, 重建管道 (每秒一试, Ctrl+C 可停)\n";
+            for (int tries=0; global_running; ++tries) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                cap.open(pipe_str, cv::CAP_GSTREAMER);
+                if (cap.isOpened()) break;
+                if (tries % 10 == 9)
+                    std::cerr<<"⚠ AI: 采集流仍不可用 ("<<tries+1<<"s): 采集卡在位/模式是否"
+                                "匹配 ("<<cam_dev<<")?\n";
+            }
+            if (!global_running) break;
+            read_fails=0;
+            std::cerr<<"✅ AI: 采集流已重建\n";
+            continue;
+        }
         read_fails=0;
         const float conf_thr=g_conf_thr.load(), y_off_pct=g_y_off_pct.load(),
                     fov_r=g_fov_radius.load(), max_v=g_max_v.load();
@@ -193,20 +217,20 @@ void ai_thread(std::string model_path, int target_cls,
             if (end2end) {
                 d.conf=outVal(od,ol,4,i);
                 d.class_id=(int)std::round(outVal(od,ol,5,i));
-                if (d.conf<conf_thr||d.class_id!=target_cls) continue;
+                if (d.conf<conf_thr||(target_cls>=0&&d.class_id!=target_cls)) continue;
                 float x1=outVal(od,ol,0,i),y1=outVal(od,ol,1,i),
                       x2=outVal(od,ol,2,i),y2=outVal(od,ol,3,i);
                 d.cx=(x1+x2)*.5f;d.cy=(y1+y2)*.5f;d.w=x2-x1;d.h=y2-y1;
             } else if (yolov5) {
                 float obj=outVal(od,ol,4,i),mc=0;int ci=-1;
                 for(int c=0;c<nclass;++c){float s=obj*outVal(od,ol,5+c,i);if(s>mc){mc=s;ci=c;}}
-                if(mc<conf_thr||ci!=target_cls)continue;
+                if(mc<conf_thr||(target_cls>=0&&ci!=target_cls))continue;
                 d.cx=outVal(od,ol,0,i);d.cy=outVal(od,ol,1,i);
                 d.w=outVal(od,ol,2,i);d.h=outVal(od,ol,3,i);d.conf=mc;d.class_id=ci;
             } else {
                 float mc=0;int ci=-1;
                 for(int c=0;c<nclass;++c){float s=outVal(od,ol,4+c,i);if(s>mc){mc=s;ci=c;}}
-                if(mc<conf_thr||ci!=target_cls)continue;
+                if(mc<conf_thr||(target_cls>=0&&ci!=target_cls))continue;
                 d.cx=outVal(od,ol,0,i);d.cy=outVal(od,ol,1,i);
                 d.w=outVal(od,ol,2,i);d.h=outVal(od,ol,3,i);d.conf=mc;d.class_id=ci;
             }
@@ -331,7 +355,9 @@ void ai_thread(std::string model_path, int target_cls,
                             g_left_down.load()?cv::Scalar(0,0,255):cv::Scalar(0,255,0),2);
             }
             cv::imshow("Aimbot",frame);
-            if (cv::waitKey(1)==27) break;
+            // ESC = 结束**整次运行**而不只是本窗口: 采集线程若在进程活着时停下, 鼠标
+            //   独占读取与 UDC 会话就没有任何东西在喂了 —— 那是必须避免的状态
+            if (cv::waitKey(1)==27) { global_running=false; break; }
         }
     }
 

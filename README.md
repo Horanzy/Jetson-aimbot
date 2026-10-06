@@ -54,6 +54,7 @@ launches; the WebUI reads the guard's effective value, not its literal text.
 | Script VAR | CLI | Meaning |
 |---|---|---|
 | `OUTPUT_MODE` | `-M` | `hid` / `pad` / `p5g` — mutually exclusive, each owns the UDC |
+| `CLASS_ID` | `-c` | target class (`-1` = do not filter by class — the firmware does not clamp `-c`, so the panel passes it through as-is) |
 | `MOUSE_KEYWORD` | `-D` | hid: mouse `by-id` match substring (empty = lexicographically first `*-event-mouse`) |
 | `PAD_KEYWORD` | `-P` | pad/p5g: gamepad match substring (empty = any `*-event-joystick`; the dongle's own node is excluded) |
 | `PAD_TRIG_THR` | `-T` | pad/p5g: trigger threshold in % of full scale, shared by RT and LT; it gates the aim-trigger decision only — the analog value passes through 1:1 (hot param `padthr`) |

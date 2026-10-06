@@ -24,6 +24,7 @@ arena/trace_out/
 .DS_Store
 Thumbs.db
 desktop.ini
+.zcode/
 
 # ---- 个人游戏脚本 (含私有标定值, 不进仓库; 仓库只留一份模板) ----
 scripts/game/*

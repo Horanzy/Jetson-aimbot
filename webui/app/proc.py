@@ -12,12 +12,15 @@ sudo 前缀 (需 NOPASSWD), aimbot 本身仍以服务身份运行 —— 它要�
 
 状态机: stopped → starting → running → exited (→ stopped 由下次启动覆盖)。
 异常退出 (非用户停止且退出码非 0) 置 abnormal, UI 横幅可查。
-WebUI 自身重启时扫描 /proc 认领已存活的 aimbot (adopted, 日志不可见但可停止)。
+WebUI 自身重启时扫描 /proc 认领已存活的 aimbot (adopted, 日志不可见但可停止); 状态停在
+stopped/exited 时也定期回看 (面板起来之后才跑起来的实例同样要被看见 —— 见 api.py 的 WS 心跳),
+于是"存活实例"不会被页面显示成"已停止"而诱导双开, 【启动】也不会在没清场的情况下撞实例锁。
 """
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import threading
@@ -45,6 +48,13 @@ RUNNING_STATES = ("starting", "running", "stopping")
 
 STEP_NAMES = ("jetson_clocks 频率锁定", "raw_gadget 鼠标通道", "aimbot 进程")
 
+# stdout 走管道时 C++ 的 std::cout 是**块缓冲** (4KB 或进程退出才出): 页面就只能看到
+# 走 stderr 的错误行, 正常行 (✅ 热参数通道 / 模型: / [AI FPS] / [热参]) 全都等到退出
+# 才一次到达 —— 运行中的实例等于没有活日志。stdbuf -oL 把它改成行缓冲, 等价于手动
+# SSH 时终端给的那一份 (tty 本来就是行缓冲), 于是日志随写随到。
+# 缺 stdbuf 的极简系统上退回直接执行: 行为退化成"退出时才见日志", 但绝不因此起不来。
+STDBUF = ("stdbuf", "-oL", "-eL")
+
 
 def sudo_prefix():
     return [] if (hasattr(os, "geteuid") and os.geteuid() == 0) else ["sudo"]
@@ -66,24 +76,29 @@ def build_argv(root: Path, params: dict, script_path: Path) -> list:
     mode = str(params.get("output_mode") or "hid")
     if mode not in discover.OUTPUT_MODES:
         mode = "hid"
-    slot = lambda a: params.get("%s_%s" % (mode, a), 100)
+    # 缺项兜底一律取 discover.PARAM_DEFS 的默认值 —— 参数默认值只有一个定义点,
+    #   面板命令行不会与参数页/脚本模板悄悄分叉 (parse_script_params 本来就会把每个键
+    #   填成默认值, 这里只是让"没填"与"填了默认"落成同一个数)
+    D = discover.PARAM_DEFS
+    dflt = lambda k: D[k]["default"]
+    slot = lambda a: params.get("%s_%s" % (mode, a), dflt("%s_%s" % (mode, a)))
     model = str(params.get("model") or "")
     model_abs = model if os.path.isabs(model) else str(root / model)
     argv = [str(root / "bin" / "aimbot"),
             "-m", model_abs,
-            "-c", fmt_num(params.get("class_id", 0)),
-            "-t", fmt_num(params.get("conf", 0.5)),
-            "-y", fmt_num(params.get("y_offset", 65.0)),
-            "-d", str(params.get("cam_dev", "Asus")),
-            "-f", fmt_num(params.get("cam_fps", 120)),
-            "-x", fmt_num(params.get("max_speed", 2000.0)),
+            "-c", fmt_num(params.get("class_id", dflt("class_id"))),
+            "-t", fmt_num(params.get("conf", dflt("conf"))),
+            "-y", fmt_num(params.get("y_offset", dflt("y_offset"))),
+            "-d", str(params.get("cam_dev") or ""),
+            "-f", fmt_num(params.get("cam_fps", dflt("cam_fps"))),
+            "-x", fmt_num(params.get("max_speed", dflt("max_speed"))),
             "-S", str(script_path),
             # 拉枪速度倍率 (逐轴, 100 = 基线) — 与脚本同构地显式给出, 缺省即脚本值
             "--spd", "%d,%d" % (slot("spd_x"), slot("spd_y")),
             "--ads-spd", "%d,%d" % (slot("ads_spd_x"), slot("ads_spd_y")),
-            "-k", str(params.get("aim_key", "both")),
+            "-k", str(params.get("aim_key", dflt("aim_key"))),
             "-a", "y" if params.get("aim_enabled", True) else "n",
-            "-r", fmt_num(params.get("fov", 150.0)),
+            "-r", fmt_num(params.get("fov", dflt("fov"))),
             "-v", "y" if params.get("preview") else "n"]
     # 本模式那一槽的延迟 = 本模式那条标定 VAR (hid → HID_L_EST, pad → PAD_L_EST,
     #   p5g → P5G_L_EST); 缺行缺值时省略 -l, 固件按默认兜底
@@ -116,8 +131,21 @@ def cmd_string(argv: list) -> str:
     return " ".join(shlex.quote(a) for a in argv)
 
 
+def wrapped_argv(argv: list) -> list:
+    """行缓冲包装 (见 STDBUF 的理由); 命令本身不变 —— 包装只是给它一个行缓冲的 stdout。
+
+    进程仍是同一个 pid 与同一个 exe (stdbuf 设置 LD_PRELOAD 后 exec 目标), 所以
+    孤儿认领的 /proc/*/exe 精确匹配照旧成立。"""
+    return list(STDBUF) + list(argv) if shutil.which(STDBUF[0]) else list(argv)
+
+
 def find_aimbot_pids(bin_path: str) -> list:
-    """/proc 扫描 exe==bin_path 的进程 (精确路径匹配, 覆盖 SSH 手跑实例)。"""
+    """/proc 扫描 exe==bin_path 的进程 (精确路径匹配, 覆盖 SSH 手跑实例)。
+
+    两侧都先 realpath 再比: bin_path 由操作员填的部署根拼出来 (可能带符号链接段, 例如
+    /home 指到别处), 而 /proc/<pid>/exe 读出来的是内核侧的真实路径 —— 只归一化一侧等于
+    永不匹配, 于是认领与启动前的清场一起变成静默的空操作。"""
+    want = os.path.realpath(bin_path)
     pids = []
     try:
         entries = list(Path("/proc").iterdir())
@@ -127,11 +155,35 @@ def find_aimbot_pids(bin_path: str) -> list:
         if not d.name.isdigit():
             continue
         try:
-            if os.path.realpath(str(d / "exe")) == bin_path:
+            if os.path.realpath(str(d / "exe")) == want:
                 pids.append(int(d.name))
         except OSError:
             continue
     return sorted(pids)
+
+
+def aimbot_lock_free():
+    """实例锁 /run/aimbot.lock 是否已无人持有 (None = 判不了, 如锁文件打不开)。
+
+    锁由内核在持锁进程**彻底**退出时释放 —— 比 /proc 项消失更接近"独占资源空出来
+    了": /proc 项在进程已死未收尸 (僵尸) 的状态下仍然存在, 而彼时锁早已释放。
+    SIGTERM 之后等它, 等的就是"上一个实例真的可以被打扰"这件事本身。
+    (fcntl 在函数内导入: 与 sudo_prefix 的 geteuid 守卫同一理由, 模块保持可移植。)"""
+    import fcntl
+    try:
+        fd = os.open("/run/aimbot.lock", os.O_RDWR)
+    except FileNotFoundError:
+        return True                          # 锁文件不在 = 从未有实例取过锁
+    except OSError:
+        return None                          # 权限等: 判不了 (非 root 部署)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def send_hot(port: int, wire: dict) -> None:
@@ -148,7 +200,8 @@ def send_hot(port: int, wire: dict) -> None:
 class InstanceManager:
     def __init__(self, history_path: Path):
         self._hist_path = history_path
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()      # 状态本身的锁 (快照/日志/字段; 微秒级)
+        self._start_lock = threading.Lock()  # 串行整段启动序列 (含清场的等待), 见 start()
         self._log = deque(maxlen=5000)      # [(seq, line)]
         self._seq = 0
         self._proc = None
@@ -169,6 +222,10 @@ class InstanceManager:
         self.hot_port = None
         self.fps = None
         self.fps_hist = []                  # 本次运行 [(ts, fps)]; 重新启动即清空 (会话历史)
+        # 会话纪元: 每次清空读数历史 +1。前端与 WS 的增量游标都是单调的, 而清空让下标回到
+        #   0 —— 纪元是"历史被换掉"这件事本身的可观测形式, WS 据此把本连接的游标归零 (见
+        #   api.py 的 fps_ep), 否则重启后打开的页面拿不到新会话的读数。
+        self.fps_epoch = 0
         self.cap_counts = None              # 本次运行截图累计 {"fire","det","auto"}; 来自 [SAVE]
         self.model_info = None              # 本次运行模型信息 {"arch","size","classes"}; 来自 "模型:" 行
         self.calib_live = None              # 运行中标定回执 {"s","l"}
@@ -229,7 +286,7 @@ class InstanceManager:
                 "fps": self.fps, "calib_live": self.calib_live,
                 "capture": dict(self.cap_counts) if self.cap_counts else None,
                 "model_info": dict(self.model_info) if self.model_info else None,
-                "fps_hist_len": len(self.fps_hist),
+                "fps_epoch": self.fps_epoch,
                 "log_seq": self._seq,
             }
 
@@ -237,46 +294,61 @@ class InstanceManager:
 
     def start(self, root: Path, profile: str, display_name: str,
               params: dict, script_path: Path):
-        with self._lock:
-            # 【启动】= 以新设置重启 = 保存 + 清场 + 拉起: 在跑的实例 (含 SSH 手跑被认领的)
-            # 先停掉 —— 否则"按【启动】接管"只是一个不成立的提示。清场后 state 落到
-            # starting, 旧进程的 pump 线程收尾时按进程对象判别, 不会覆盖新状态。
-            if self.state in RUNNING_STATES:
-                self._append_log("■ 已有实例在跑 (%s): 先停止, 再以新设置启动" % self.state)
-                self.kill_all(root)
+        # 启动序列整段由 _start_lock 串行 (两次并发【启动】不交替), 而 _lock 只护状态本身:
+        #   清场要等旧进程彻底退出 (最长 5s), 把它圈进 _lock 等于让同一段时间里每个 HTTP 请求、
+        #   每条 WS 快照一起排队 —— 面板的响应性不该由别人进程的退出速度决定。
+        with self._start_lock:
+            with self._lock:
+                stale = self.state if self.state in RUNNING_STATES else None
+                self._user_stop = False     # 本次启动的窗口从这一拍开始: 窗口内到达的【停止】必须可见
+            # 【启动】= 以新设置重启 = 保存 + 清场 + 拉起: 在跑的实例先停掉 —— 否则"按
+            #   【启动】接管"只是一个不成立的提示。
+            if stale:
+                self._append_log("■ 已有实例在跑 (%s): 先停止, 再以新设置启动" % stale)
+            # 清场不看面板自己认不认得这个实例: /proc 扫描没命中就立即返回, 命中了就必须先收掉。
+            #   认领有窗口 (面板起来之后才在别处跑起来的实例), 漏掉它等于让新进程撞上实例锁、
+            #   rc=1 退出, 页面只会报一句"异常退出"。
+            self.kill_all(root)
+            with self._lock:
+                if self._user_stop:         # 清场期间到达的【停止】: 停止胜出, 不把实例又拉起来
+                    self._proc = None
+                    self.pid = None
+                    return False, "启动期间收到【停止】: 本次启动已取消"
+                bin_path = root / "bin" / "aimbot"
+                if not bin_path.is_file():
+                    return False, "bin/aimbot 不存在 —— 先在「模型与运维」页编译"
+                model = params.get("model")
+                if not model:
+                    return False, "未选择模型 engine"
+                model_abs = model if os.path.isabs(model) else str(root / model)
+                if not Path(model_abs).is_file():
+                    return False, "模型不存在: %s (先 convert 或重选)" % model
+                argv = build_argv(root, params, script_path)
+                # 清场后 state 落到 starting, 旧进程的 pump 线程收尾时按进程对象判别, 不会覆盖
+                #   新状态 —— 句柄在这里注销, 它那份"还是不是我"的判据就此让位
                 self._proc = None
                 self.pid = None
-            bin_path = root / "bin" / "aimbot"
-            if not bin_path.is_file():
-                return False, "bin/aimbot 不存在 —— 先在「模型与运维」页编译"
-            model = params.get("model")
-            if not model:
-                return False, "未选择模型 engine"
-            model_abs = model if os.path.isabs(model) else str(root / model)
-            if not Path(model_abs).is_file():
-                return False, "模型不存在: %s (先 convert 或重选)" % model
-            argv = build_argv(root, params, script_path)
-            self._user_stop = False
-            self.state = "starting"
-            self.profile = profile
-            self.display_name = display_name
-            self.adopted = False
-            self.error = None
-            self.exit_code = None
-            self.exit_signal = None
-            self.abnormal = False
-            self.ended_at = None
-            self.started_at = None
-            self.fps = None
-            self.fps_hist = []              # 会话历史: 新的一次运行从空开始
-            self.cap_counts = {"fire": 0, "det": 0, "auto": 0}
-            self.model_info = None
-            self.calib_live = None
-            self.steps = [{"name": n, "status": "pending", "detail": "", "ms": 0}
-                          for n in STEP_NAMES]
-            self._append_log("════ 启动 %s (%s) ════" % (display_name, profile))
-            self._append_log("$ " + cmd_string(argv))
-        threading.Thread(target=self._run, args=(root, argv), daemon=True).start()
+                self.state = "starting"
+                self.profile = profile
+                self.display_name = display_name
+                self.adopted = False
+                self.error = None
+                self.exit_code = None
+                self.exit_signal = None
+                self.abnormal = False
+                self.ended_at = None
+                self.started_at = None
+                self.fps = None
+                self.fps_hist = []          # 会话历史: 新的一次运行从空开始
+                self.fps_epoch += 1         # 历史被换掉: 打开的页面的推进游标据此归零
+                self.cap_counts = {"fire": 0, "det": 0, "auto": 0}
+                self.model_info = None
+                self.calib_live = None
+                self.steps = [{"name": n, "status": "pending", "detail": "", "ms": 0}
+                              for n in STEP_NAMES]
+                self._append_log("════ 启动 %s (%s) ════" % (display_name, profile))
+                self._append_log("  + cmd_string(wrapped_argv(argv)))
+            threading.Thread(target=self._run, args=(root, argv), daemon=True).start()
         return True, ""
 
     def _run_step(self, cmd: list, timeout: int):
@@ -323,7 +395,8 @@ class InstanceManager:
         if self._check_user_stop():
             return
         try:
-            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(wrapped_argv(argv), stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, cwd=str(root))
         except OSError as e:
             self.steps[2]["status"] = "fail"
@@ -493,6 +566,7 @@ class InstanceManager:
             self.error = None
             self.fps = None
             self.fps_hist = []              # 认领实例无日志: 上一会话的历史不再展示
+            self.fps_epoch += 1             # 同上: 旧会话的读数从此不再存在
             self.cap_counts = None
             self.model_info = None
             self.hot_capable = bool(info.get("hot_capable"))

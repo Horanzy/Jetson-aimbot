@@ -21,7 +21,7 @@ TRT="-lnvinfer -lnvinfer_plugin -lcudart -Xcompiler -pthread"
 
 # 模块清单 = src/ 下的全部编译单元 (main.cu 与 core/io 各 .cu 逐一对应)
 MODULES="main \
-         core/control core/estimator core/calib core/trt core/state \
+         core/control core/estimator core/calib core/trt core/state core/proc_util \
          io/capture io/hid_mouse io/usbraw io/hotctl io/calib_run io/pad_input io/pad_output \
          io/pad_xinput io/pad_p5g"
 

@@ -180,6 +180,14 @@ constexpr float CAL_EDGE_SNR       = 3.0f;   // 边沿/响应检出 (σ 倍数)
 constexpr int   CAL_TRIGGER_MS     = CALIB_TRIGGER_TICKS * 1000 / DEFAULT_FREQ;
 constexpr float CAL_RESP_MIN       = 0.05f;  // 相关峰中位下限 (纹理地板; 纳入门的 5 倍)
 constexpr int   CAL_SIGMA_MIN_N    = 20;     // 静止窗池化样本数下限 (中位 SE ≤30%)
+// σ (噪声底) 的地板 = 测量链自身的分辨率。数字源 + 确定性渲染时, 静止窗相邻两帧逐像素相同
+//   (实测 resp 恰为 1.000、位移值域 ±0.001px), σ 因此精确为 0 —— 而 σ 是三个门 (起始沿的
+//   噪声包络 K·σ√n、到位即停、一致性容差) 唯一的尺度, 为 0 就没有尺度可言。此处取 0.01px:
+//   一维投影相位相关的实测精度 (见 core/calib.h 头部的 1-D vs 2-D 对照, build/calib_test
+//   的 [3] 段在合成帧上复现同一批定义)。手法与 stat_of 对边沿读数用的"量化底"一致 ——
+//   量化是物理的, 不能当零。地板只抬不降: 有噪声的源 (实测 σ 0.01–0.1px) 一点不受影响;
+//   真正冻结的源仍会被抓住, 但由**激励段**读数抓 (行程为 0 → 不可测), 理由才是对的。
+constexpr float CAL_SIGMA_FLOOR_PX = 0.01f;
 constexpr int   CAL_MIN_READINGS   = 5;      // 每个读数族的最少读数 (中位+MAD 的最小样本量)
 constexpr float CAL_DISP_FRAMES    = 1.0f;   // 散度门 (× 实测采样间隔 dt)
 constexpr float CAL_CONSIST_Z      = 3.0f;   // 两读数一致性 (3 倍合并标准误)
@@ -266,6 +274,13 @@ struct CalResult {
     const char* err = "";          // 整体失败原因
     float sigma[2] = {0, 0};       // 停顿静止窗估出的噪声底 (px/帧, 逐轴)
     int   sigma_n[2] = {0, 0};
+    // 停顿池的原始三件套 (σ 门的判据来源, 逐轴): 位移值域 [min,max]、恰好为 0 的条数、
+    //   相关系数峰 (resp) 的中位、被判为静止簇的块数中位 (9 块制)。σ=0 时它把"画面完全
+    //   静止"拆成可判的三种: 两帧完全相同 (resp≈1) / 投影退化 (resp=0 且值域 0) /
+    //   统计口径错 (值域非零却算出 σ=0)。
+    float sig_min[2] = {0, 0}, sig_max[2] = {0, 0};
+    int   sig_zero[2] = {0, 0};
+    float sig_resp[2] = {0, 0}, sig_nstatic[2] = {0, 0};
     float l_est = 0;               // 回写值 (仅 ok 时有效)
     // 读数族 (逐轴与全轮): 中位 + MAD + 条数
     float l_tail = 0, l_tail_mad = 0;     int l_tail_n = 0;

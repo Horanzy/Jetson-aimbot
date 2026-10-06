@@ -47,13 +47,20 @@
 //  本文件为程序入口: 参数解析, 设备打开, 线程孵化与 timerfd 控制主循环 (拍率 =
 //    DEFAULT_FREQ, core/state.h); 其余按归属分模块 — core/ (共享状态/控制律/
 //    估计器/标定/TRT 辅助), io/ (采集/鼠标输入与 USB 输出/热参)。
+//
+//  单实例: 本进程独占两样资源 —— UDC (raw_gadget 会话 open 即绑) 与采集卡, 故参数
+//    解析之后、碰任何设备之前先在 /run/aimbot.lock 取一把 flock (core/proc_util);
+//    锁已在别人手里就点出它的 pid 与命令行并以非 0 退出。
 // ============================================================================
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -63,11 +70,13 @@
 
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
 #include "core/calib.h"
 #include "core/control.h"
+#include "core/proc_util.h"
 #include "core/state.h"
 #include "io/calib_run.h"
 #include "io/capture.h"
@@ -92,11 +101,51 @@ int main(int argc, char* argv[]) {
              <<"  AI 视觉自瞄 (ff_pi_acc 控制律)\n"
              <<"========================================\n";
 
+    // 构建身份: 日志里带上"这是哪个二进制跑的"。同一份日志该不该归因到某次改动,
+    //   靠的是构建本身可辨 (路径/大小/编译时刻), 不是记忆。
+    {
+        char exe[512] = {0};
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if (n > 0) {
+            std::cout << "二进制: " << exe;
+            struct stat st{};
+            if (stat(exe, &st) == 0) {
+                char tbuf[32] = {0};
+                std::time_t mt = (std::time_t)st.st_mtime;
+                std::tm tmv{};
+                if (localtime_r(&mt, &tmv))
+                    std::strftime(tbuf, sizeof(tbuf), "%m-%d %H:%M", &tmv);
+                std::cout << " (" << (long long)st.st_size << " 字节, 编译于 " << tbuf << ")";
+            }
+            std::cout << "\n";
+        }
+    }
+
     std::string a_m,a_c,a_t,a_y,a_d,a_f,a_x,a_l,a_S,a_k,a_v,a_r,a_D;
     std::string a_o,a_a,a_e,a_spd,a_adsspd; bool have_e=false;
     std::string a_M,a_P,a_T; bool pad_dump=false;
     int fire_ms=300; double auto_s=10;
     int cooldown_ms=500; int jpeg_q=95;
+
+    // 数值参数的统一出口: 非数字是操作失误, 要给一行原因并以非零退出 —— std::stof 抛出的
+    //   异常逃出 main 会变成 std::terminate (只说 "terminate called after throwing…",
+    //   不说哪个参数)。失败只置标志, 由解析段末尾汇成一次退出 (此时锁已取、设备一个没碰)。
+    bool args_ok=true;
+    auto numf=[&](const std::string& v,const char* flag)->float{
+        size_t p=0; float f=0;
+        try{ f=std::stof(v,&p); }catch(const std::exception&){ p=0; }
+        if(p!=v.size()){ std::cerr<<"❌ "<<flag<<" 不是数字: \""<<v<<"\"\n"; args_ok=false; }
+        return f; };
+    auto numi=[&](const std::string& v,const char* flag)->int{
+        size_t p=0; int x=0;
+        try{ x=std::stoi(v,&p); }catch(const std::exception&){ p=0; }
+        if(p!=v.size()){ std::cerr<<"❌ "<<flag<<" 不是整数: \""<<v<<"\"\n"; args_ok=false; }
+        return x; };
+    auto numd=[&](const std::string& v,const char* flag)->double{
+        size_t p=0; double d=0;
+        try{ d=std::stod(v,&p); }catch(const std::exception&){ p=0; }
+        if(p!=v.size()){ std::cerr<<"❌ "<<flag<<" 不是数字: \""<<v<<"\"\n"; args_ok=false; }
+        return d; };
 
     for (int i=1;i<argc;++i) {
         std::string arg=argv[i];
@@ -114,10 +163,10 @@ int main(int argc, char* argv[]) {
         else if (arg=="-o"&&i+1<argc) a_o=argv[++i];
         else if (arg=="-a"&&i+1<argc) a_a=argv[++i];
         else if (arg=="-e"&&i+1<argc) { a_e=argv[++i]; have_e=true; }
-        else if (arg=="-F"&&i+1<argc) fire_ms=std::stoi(argv[++i]);
-        else if (arg=="-A"&&i+1<argc) auto_s=std::stod(argv[++i]);
-        else if (arg=="-C"&&i+1<argc) cooldown_ms=std::stoi(argv[++i]);
-        else if (arg=="-q"&&i+1<argc) jpeg_q=std::stoi(argv[++i]);
+        else if (arg=="-F"&&i+1<argc) fire_ms=numi(argv[++i],"-F");
+        else if (arg=="-A"&&i+1<argc) auto_s=numd(argv[++i],"-A");
+        else if (arg=="-C"&&i+1<argc) cooldown_ms=numi(argv[++i],"-C");
+        else if (arg=="-q"&&i+1<argc) jpeg_q=numi(argv[++i],"-q");
         else if (arg=="-r"&&i+1<argc) a_r=argv[++i];
         else if (arg=="-D"&&i+1<argc) a_D=argv[++i];
         else if (arg=="-M"&&i+1<argc) a_M=argv[++i];
@@ -129,7 +178,8 @@ int main(int argc, char* argv[]) {
         else if (arg=="-h"||arg=="--help") {
             std::cout<<"用法: "<<argv[0]<<" [自瞄选项] [采集选项]\n"
                 "\n自瞄选项:\n"
-                "  -m <路径>  模型       -c <ID>   类别      -t <阈值> 置信度\n"
+                "  -m <路径>  模型       -c <ID>   类别 (-1=不筛)  -t <阈值> 置信度
+"
                 "  -y <偏移>  部位       -d <采集卡> 名字或 /dev/videoN\n"
                 "  -f <帧率>  120/60     -x <速度> 最大px/s\n"
                 "  -l <L>     初始延迟\n"
@@ -167,24 +217,34 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (!args_ok) return 1;                       // 参数面先失败 (锁还没取, 设备一个都还没碰)
+
+    // 实例闸门: 独占资源 (UDC 的 raw_gadget 会话 / 采集卡) 一次只归一个进程, 故在碰
+    //   任何设备之前先取锁 —— 第二个实例今天会撞在 UDC 上报 EBUSY, 而那句话说不出是
+    //   谁占着; 取不到锁时这里点出持有者的 pid 与命令行, 退出码非 0。
+    if (!instance_lock_acquire()) return 1;
+
     std::string model_path;
     if (!a_m.empty()) { model_path=a_m;
         if (!std::ifstream(model_path).good()) { std::cerr<<"❌ 模型不存在\n"; return 1; }
     } else { while(true) { std::cout<<"模型路径: "; std::getline(std::cin,model_path);
              if (std::ifstream(model_path).good()) break; std::cerr<<"文件不存在\n"; } }
 
-    int   cls     =std::stoi(!a_c.empty()?a_c:get_input_with_default("类别ID","0"));
+    int   cls     =numi(!a_c.empty()?a_c:get_input_with_default("类别ID","0"),"-c");
     // 交互默认与启动模板/文档同值 (置信度 0.5; 速度上限 2000 = scripts/game/
     //   template.sh.example 里 MAX_SPEED 的成文推导的落点) — 只交互式跑固件的人与经
     //   webui/模板启动的人落在同一个工作点上。
-    float conf    =std::stof(!a_t.empty()?a_t:get_input_with_default("置信度","0.5"));
-    float y_off   =std::stof(!a_y.empty()?a_y:get_input_with_default("Y偏移","65"));
-    int   cam_fps =std::stoi(!a_f.empty()?a_f:get_input_with_default("帧率","120"));
+    // 夹取带取 core/state.h 的唯一定义点 (与热参同一份): 命令行给的是初值, 热参给的是
+    //   运行中那一份 —— 手误 -t 5 原样进去就是"永不触发", 而同一个值经 UDP 下发是被夹的。
+    float conf    =std::clamp(numf(!a_t.empty()?a_t:get_input_with_default("置信度","0.5"),"-t"),CONF_THR_MIN,CONF_THR_MAX);
+    float y_off   =std::clamp(numf(!a_y.empty()?a_y:get_input_with_default("Y偏移","65"),"-y"),Y_OFF_PCT_MIN,Y_OFF_PCT_MAX);
+    int   cam_fps =numi(!a_f.empty()?a_f:get_input_with_default("帧率","120"),"-f");
     cam_fps=std::clamp(cam_fps,1,240);
-    float max_spd =std::stof(!a_x.empty()?a_x:get_input_with_default("最大速度","2000"));
+    float max_spd =std::clamp(numf(!a_x.empty()?a_x:get_input_with_default("最大速度","2000"),"-x"),SPD_CAP_MIN,SPD_CAP_MAX);
     max_spd=std::clamp(max_spd,100.0f,20000.0f);
     const float max_v=max_spd/1000.0f;
-    float init_l=std::clamp(std::stof(a_l.empty()?"60":a_l),L_MIN,L_MAX);
+    float init_l=std::clamp(numf(a_l.empty()?std::to_string((int)L_INIT_MS):a_l,"-l"),L_MIN,L_MAX);
+    if (!args_ok) return 1;                       // 参数面先失败 (锁已取, 设备一个都还没碰)
     const std::string persist_path=a_S;
     // 拉枪速度倍率 (核心语义见 core/state.h): 有效灵敏度 = 基线/(倍率/100),
     //   --spd <x>[,<y>] (y 省略 = 与 x 同) / --ads-spd <x>[,<y>]; 缺省 = 100 = 基线。
@@ -235,12 +295,14 @@ int main(int argc, char* argv[]) {
     std::string aim_key=!a_k.empty()?a_k:get_input_with_default("触发键","fire");
     int aim_mode=0;
     if(aim_key=="ads")aim_mode=1; else if(aim_key=="both")aim_mode=2;
-    else if(aim_key!="fire")std::cerr<<"未知触发键, 用 fire\n";
+    else if(aim_key!="fire")std::cerr<<"未知触发键, 用 fire/ads/both\n";
     std::string pv=!a_v.empty()?a_v:get_input_with_default("预览(y/n)","n");
     bool preview=(pv=="y"||pv=="Y");
     if(!preview) unsetenv("DISPLAY");
     jpeg_q=std::clamp(jpeg_q,1,100);
-    float fov_r=std::clamp(std::stof(a_r.empty()?"150":a_r),10.0f,1000.0f);
+    float fov_r=std::clamp(numf(a_r.empty()?std::to_string((int)FOV_RADIUS):a_r,"-r"),
+                           FOV_RADIUS_MIN,FOV_RADIUS_MAX);
+    if (!args_ok) return 1;                       // 同上: 每段解析各自收口, 不是只在开头拦一次
 
     // 鼠标接管 (默认开) 与截图源 (默认全开; -e 给出时以该列表为准, 可为空 = 全关)
     bool aim_on=!(a_a=="n"||a_a=="N");

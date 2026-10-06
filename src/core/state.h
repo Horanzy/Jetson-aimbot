@@ -38,6 +38,17 @@ const int   HOT_CTL_PORT = 47700;                    // 热参数通道端口 (U
 const int   CAP_SIZE     = 640;                      // 最小采集边长 (px): 模型输入更小时也按此尺寸采集, 再居中裁到模型输入
 const float TICK_MS      = 1000.0f / DEFAULT_FREQ;   // 控制拍周期 (ms)
 
+// ---- 数值参数的夹取带 (唯一定义点): 命令行给的是初值, 热参给的是运行中那一份 —— 两处
+//      同带, 于是"命令行绕过热参夹取"这种缝不存在 (-t/-y 曾只在热参侧夹取)。带本身的
+//      出处: 置信度是概率, 偏移是满量程百分比, 速度帽与 FOV 半径的带是防误输入。 ----
+constexpr float CONF_THR_MIN = 0.0f,   CONF_THR_MAX = 1.0f;
+constexpr float Y_OFF_PCT_MIN = 0.0f,  Y_OFF_PCT_MAX = 100.0f;
+constexpr float SPD_CAP_MIN = 100.0f,  SPD_CAP_MAX = 20000.0f;   // 速度帽 px/s (有意义带见 AGENTS 的 -x 推导)
+constexpr float FOV_RADIUS_MIN = 10.0f, FOV_RADIUS_MAX = 1000.0f;
+// 起手延迟 (ms): 标定是 L 的唯一起源, 它只在第一轮标定之前被用到 —— 取带 [L_MIN, L_MAX]
+//   的中点 60 是选择规则 (中点的先验误差最小), 一轮标定就把它换掉。
+constexpr float L_INIT_MS = 60.0f;
+
 // 时长一律以墙钟毫秒为准, 拍数是它的换算结果: 拍数写死会在换拍率时改变物理
 //   时长 (标定的激励段/停顿、触发与回执窗口都是设计量), 故拍数只由 ms 导出。
 constexpr int ms_to_ticks(int ms) { return ms * DEFAULT_FREQ / 1000; }
@@ -130,12 +141,12 @@ inline double elapsed_ms(
 struct TargetState {
     float px = 0, py = 0, vx = 0, vy = 0;
     float ax_e = 0, ay_e = 0;                    // â 加速度估计 (px/ms², 0=未通过显著性/重建/门控)
-    float last_dt = 1000.0f / 120.0f;            // 最近一帧的滤波增益 (供 â 反演与 ε 修正)
+    float last_dt = PRED_DT0;                    // 最近一帧的滤波增益 (供 â 反演与 ε 修正; 初值 = 参考帧周期)
     float last_alpha = PRED_ALPHA0, last_beta = PRED_BETA0;
     float cs = 0;                                // CUSUM 告警电平 (σ 倍数归一, 信任度来源)
     bool  valid = false;
     std::chrono::steady_clock::time_point t_pub;
-    float l_est_ms = 60.0f;                      // 标定量: 环路延迟 (ms), 唯一被回写的量
+    float l_est_ms = L_INIT_MS;                  // 标定量: 环路延迟 (ms), 唯一被回写的量
     std::mutex mtx;
 };
 extern TargetState g_target;
@@ -189,6 +200,9 @@ struct MouseState {
 };
 
 // ---- 异步写盘队列 ----
+// 深度 8 是突发缓冲不是节流器: 截图按突发产生 (三源同拍叠加), 单张 JPEG 落盘几十 ms,
+//   8 = 三源连发叠加的数倍余量; 再深只会把磁盘卡顿时延拉长, 满了按设计丢弃并以
+//   g_dropped 计数让过载可见 (采集统计行打印)。
 const size_t SAVE_QUEUE_MAX = 8;
 struct SaveTask { cv::Mat img; std::string path; };
 extern std::queue<SaveTask> g_save_q;

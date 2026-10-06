@@ -296,24 +296,65 @@ CalResult cal_fit(CalMode mode, const std::deque<CalibSample>& hist,
     const double frame = frame_of(hist);
     r.dt_ms = (float)frame;
 
+    // σ 门失败时的现场: **激励段窗内**的样本。正常路径下这些量由逐段读数给出, 但 σ 一失败
+    //   就在此返回, 逐段读数根本不会生成 —— 而"采样器到底看不看得见激励运动"只有这里能答:
+    //   逐帧|位移| 非 0 = 采样器看见了运动 (那 σ=0 就只可能是停顿窗本身确定);
+    //   全 0 = 采样器对运动视而不见 (取像/几何一侧的病, 与场景无关)。
+    auto print_exc = [&]() {
+        for (size_t k = 0; k < plan.size() && k < (size_t)CAL_SEGS_MAX; ++k) {
+            const CalSegWin& sg = plan[k];
+            if (sg.pause || !sg.begun || sg.skipped || sg.dir == 0) continue;
+            std::vector<float> d;
+            for (auto* s : pick(hist, sg.t0, sg.t1))
+                if (s->ok[sg.axis]) d.push_back(sg.axis ? s->sy : s->sx);
+            double sum = 0;
+            std::vector<float> mag;
+            for (float v : d) { sum += v; mag.push_back(std::fabs(v)); }
+            printf("[标定] 激励段诊断: 槽 %zu 轴%c 向%+d n=%zu 位移和 %+.1fpx 逐帧|位移|中位 %.2fpx\n",
+                   k, sg.axis ? 'Y' : 'X', (int)sg.dir, d.size(), sum,
+                   (double)(mag.empty() ? 0.0f : median_of(mag)));
+        }
+        fflush(stdout);
+    };
+
     // ---- [1] 噪声底 σ: 停顿的静止参考窗 (池化; 只覆盖被激励的轴) ----
     for (int a = 0; a < 2; ++a) {
         bool has = false;
         for (const auto& sg : plan)
             if (sg.pause && sg.axis == a && sg.begun && !sg.skipped) { has = true; break; }
         if (!has) { r.sigma[a] = 0.0f; r.sigma_n[a] = 0; continue; }
-        std::vector<float> nz;
+        std::vector<float> nz, nresp, nstat;
         for (const auto& sg : plan) {
             if (!sg.pause || sg.axis != a || !sg.begun || sg.skipped) continue;
             for (auto* s : pick(hist, shift_ms(sg.t0, (double)CAL_STATIC_FROM_MS), sg.t1))
-                if (s->ok[a]) nz.push_back(a ? s->sy : s->sx);
+                if (s->ok[a]) { nz.push_back(a ? s->sy : s->sx);
+                                nresp.push_back(s->resp[a]);
+                                nstat.push_back((float)s->n_static[a]); }
         }
         r.sigma_n[a] = (int)nz.size();
-        if ((int)nz.size() < CAL_SIGMA_MIN_N) { r.err = "停顿静止参考样本不足"; return r; }
+        if ((int)nz.size() < CAL_SIGMA_MIN_N) { print_exc(); r.err = "停顿静止参考样本不足"; return r; }
+        // 停顿池的原始量 (σ 门的来源, 只作诊断、不进任何判据; 上中位 = 排序后取 size/2)
+        {
+            const auto mid = [](std::vector<float> v) {
+                if (v.empty()) return 0.0f;
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+            r.sig_min[a] = *std::min_element(nz.begin(), nz.end());
+            r.sig_max[a] = *std::max_element(nz.begin(), nz.end());
+            for (float v : nz) if (v == 0.0f) ++r.sig_zero[a];
+            r.sig_resp[a] = mid(nresp);
+            r.sig_nstatic[a] = mid(nstat);
+        }
         r.sigma[a] = 1.4826f * median_abs(nz);
-        if (!(r.sigma[a] > 1e-3f)) {   // σ=0 = 停顿样本位移恒为零: 画面完全静止
-            r.err = "画面完全静止 (停顿样本位移恒为 0): 无游戏或画面未响应";
-            return r;
+        // 静止窗测不到噪声: 不判失败, 取测量链分辨率作地板 ( CAL_SIGMA_FLOOR_PX 的出处见其定义)。
+        //   确定性数字源就会走到这里 —— 判"画面完全静止"曾把'源逐帧确定'误报成'无游戏或画面
+        //   未响应', 而那时激励段明明每帧走 12px。
+        if (r.sigma[a] < CAL_SIGMA_FLOOR_PX) {
+            printf("[标定] 轴%c 静止窗无噪声 (σ=%.4f < 地板 %.3fpx): 按估计器分辨率定阈值 "
+                   "(源逐帧确定; 冻结源由激励段读数抓)\n",
+                   a ? 'Y' : 'X', (double)r.sigma[a], (double)CAL_SIGMA_FLOOR_PX);
+            r.sigma[a] = CAL_SIGMA_FLOOR_PX;
         }
     }
 
@@ -492,6 +533,13 @@ void cal_print_diag(CalMode mode, const CalResult& r, size_t hist_n) {
            (double)r.sigma[0], (double)r.sigma[1], r.sigma_n[0], r.sigma_n[1],
            CAL_STATIC_FROM_MS, (double)r.dt_ms, r.dt_ms > 0 ? 1000.0 / (double)r.dt_ms : 0.0,
            r.n_seg_ok, r.n_seg_all);
+    // 停顿池的原始量: σ 为 0 时, 这三项决定它是哪一种零 (见 CalResult 的同名字段)
+    printf("[标定] 停顿池: x n=%d 值域[%.3f,%.3f] 零值 %d/%d resp中位 %.3f 静止块中位 %.1f/9 "
+           "| y n=%d 值域[%.3f,%.3f] 零值 %d/%d resp中位 %.3f 静止块中位 %.1f/9\n",
+           r.sigma_n[0], (double)r.sig_min[0], (double)r.sig_max[0], r.sig_zero[0], r.sigma_n[0],
+           (double)r.sig_resp[0], (double)r.sig_nstatic[0],
+           r.sigma_n[1], (double)r.sig_min[1], (double)r.sig_max[1], r.sig_zero[1], r.sigma_n[1],
+           (double)r.sig_resp[1], (double)r.sig_nstatic[1]);
     printf("[标定] 读数: 尾迹 %d 条 中位 %.1f 离散 %.1fms | 停止沿 %d 条 中位 %.1f 离散 %.1fms "
            "| 起始沿 %d 条 中位 %.1f 离散 %.1fms (单位 ms, 散度 = MAD)\n",
            r.l_tail_n, (double)r.l_tail, (double)r.l_tail_mad,
@@ -507,11 +555,14 @@ void cal_print_diag(CalMode mode, const CalResult& r, size_t hist_n) {
                (r.l_axis_n[0] && r.l_axis_n[1]) ? "" : " (只一轴出读数)");
     if (r.err[0]) printf("[标定] 无法测量: %s (样本 %zu)\n", r.err, hist_n);
     else if (r.used_edges)
-        printf("[标定] L=%.1f ms (尾迹族不可用, 取停止沿族中位) — 只标延迟; 速度不回写 "
-               "(手感走 spdx/spdy)\n", (double)r.l_est);
+        printf("[标定] L=%.1f ms (物理环路延迟: 尾迹族不可用, 取停止沿族中位) — 只标延迟; 速度不回写 "
+               "(手感走 spdx/spdy); 这就是回写与运行态生效的值 (律的锚点是帧交付"
+               "时刻, 其后的推理段由 age 承载, 不进 L)\n", (double)r.l_est);
     else
-        printf("[标定] L=%.1f ms (尾迹族中位; 三读数见上) — 只标延迟; 速度不回写 "
-               "(手感走 spdx/spdy)\n", (double)r.l_est);
+        printf("[标定] L=%.1f ms (物理环路延迟: 尾迹族中位; 三读数见上) — 只标延迟, 速度不回写 "
+               "(手感走 spdx/spdy); 这就是回写与运行态生效的值 (律的锚点是帧交付时刻, 其后的"
+               "推理段由 age 承载, 不进 L)\n",
+               (double)r.l_est);
     fflush(stdout);
 }
 

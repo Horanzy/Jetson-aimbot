@@ -214,18 +214,26 @@ def main():
          "-m", args.model, "-d", args.cam, "-f", "120",
          "-t", "0.4", "-y", "65", "-x", "1500", "-k", "fire", "-v", "n"],
         stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
+    def log_text():
+        """整份日志 (逐次打开即关, 既不漏 fd 也不怕半行/非 UTF-8 字节)"""
+        with open(args.log, errors="replace") as f:
+            return f.read()
+
     d = None
     pad2 = None
     try:
         deadline = time.time() + 15
         while time.time() < deadline:
-            if "✅ 手柄: " in open(args.log, errors="replace").read():
+            if "✅ 手柄: " in log_text():
                 break
             if proc.poll() is not None:
-                sys.exit("✗ aimbot 提前退出:\n" + open(args.log).read())
+                sys.exit("✗ aimbot 提前退出:
+" + log_text())
             time.sleep(0.1)
         else:
-            sys.exit("✗ 15s 内 reader 未连接虚拟手柄:\n" + open(args.log).read())
+            sys.exit("✗ 15s 内 reader 未连接虚拟手柄:
+" + log_text())
         print("  reader 已连接虚拟手柄")
         d = Dump(args.log)
         pad.reset()

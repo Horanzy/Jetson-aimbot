@@ -1,7 +1,12 @@
 // ============================================================================
-//  usbraw.cu — usbraw.h 的实现: UDC 两级名字发现, raw_gadget ioctl 会话
+//  usbraw.cu — usbraw.h 的实现: UDC 实例名与 gadget 名发现, raw_gadget ioctl 会话
 //    (INIT → RUN → VBUS_DRAW), ep0 标准请求表 (控制线程), 中断 IN 发送线程与
 //    中断 OUT 收取线程。
+//
+//  UDC 被占 (INIT/RUN 的 EBUSY) 时点名占用者: configfs 的遗留实例是脚本的事, 持有
+//    /dev/raw-gadget 的进程由 report_udc_holders() 从 /proc 里列出来 (pid + 命令行);
+//    两处都查无时是死会话的内核残绑定, 报文里直接给出解绑/绑回 UDC 平台驱动的恢复
+//    命令 (三种占用的口径见 AGENTS.md 板端事实与该函数注释)。
 //
 //  阻塞收尾: stop() 置 stopping、唤醒三个线程、close fd — close 即解绑 UDC
 //    (内核 raw_gadget 驱动 raw_release → usb_gadget_unregister_driver →
@@ -20,8 +25,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -34,6 +42,7 @@
 #include <linux/hid.h>                 // HID_DT_REPORT (类 GET_DESCRIPTOR 的类型值)
 #include <linux/usb/raw_gadget.h>
 
+#include "core/proc_util.h"
 #include "core/state.h"
 
 // ioctl 数据缓冲: uapi 的 data[] 是柔性数组成员, 不能作为 struct 的中间成员
@@ -64,10 +73,41 @@ const int    OUT_RETIRE_WAIT_MS = 100;
 const int    OUT_ENABLE_TRIES   = 3;
 
 // ---- UDC 名字发现 ----------------------------------------------------------
-// 两级名字: device_name = /sys/class/udc 首个实例目录名; driver_name = 该实例
-//   父设备 driver 链接基名 (对 tegra-xudc 即 "tegra-xudc")。raw_gadget 无
-//   "空名 = 任意 UDC" 通配, gadget_bind 以 strcmp 择 UDC — 名字必须精确,
-//   截断即拒绝。
+// 两个名字都来自 sysfs, 而且是两个不同的字符串:
+//   device_name = /sys/class/udc 下首个实例的目录名 —— 内核按它择 UDC, 名字必须精确,
+//     截断即拒绝 (raw_gadget 没有 "空名 = 任意 UDC" 的通配);
+//   driver_name = 该实例 uevent 里的 USB_UDC_NAME —— 内核寻址 UDC 用的 gadget 名。
+// 后者不能从父设备的 driver 链接去推: 平台驱动名与 gadget 名并非同一字符串
+//   (dwc3 与 dwc3-gadget), 拿平台驱动名绑定会被内核拒绝 (实测 RUN 返回 EBUSY),
+//   而 uevent 里导出的正是内核自己要的那个名字。导出缺 USB_UDC_NAME 时退回平台驱动名。
+static std::string udc_uevent_name(const std::string& inst) {
+    std::ifstream ue("/sys/class/udc/" + inst + "/uevent");
+    std::string line;
+    const std::string key = "USB_UDC_NAME=";
+    while (std::getline(ue, line))
+        if (line.compare(0, key.size(), key) == 0) return line.substr(key.size());
+    return "";
+}
+
+static std::string udc_pdev_driver(const std::string& inst) {
+    char resolved[PATH_MAX];
+    if (!realpath(("/sys/class/udc/" + inst).c_str(), resolved)) return "";
+    std::string p = resolved;                         // .../<pdev>/udc/<inst>
+    size_t slash = p.rfind('/');
+    if (slash == std::string::npos) return "";
+    p.resize(slash);                                  // .../<pdev>/udc
+    slash = p.rfind('/');
+    if (slash == std::string::npos) return "";
+    p.resize(slash);                                  // .../<pdev>
+    p += "/driver";
+    char link[PATH_MAX];
+    ssize_t n = readlink(p.c_str(), link, sizeof(link) - 1);
+    if (n < 0) return "";
+    link[n] = '\0';
+    const char* drv = strrchr(link, '/');
+    return drv ? drv + 1 : link;
+}
+
 static bool discover_udc(struct usb_raw_init* init) {
     DIR* d = opendir("/sys/class/udc");
     if (!d) return false;
@@ -78,27 +118,13 @@ static bool discover_udc(struct usb_raw_init* init) {
     closedir(d);
     if (inst.empty() || inst.size() >= UDC_NAME_LENGTH_MAX) return false;
 
-    char resolved[PATH_MAX];
-    if (!realpath(("/sys/class/udc/" + inst).c_str(), resolved)) return false;
-    std::string p = resolved;                         // .../<pdev>/udc/<inst>
-    size_t slash = p.rfind('/');
-    if (slash == std::string::npos) return false;
-    p.resize(slash);                                  // .../<pdev>/udc
-    slash = p.rfind('/');
-    if (slash == std::string::npos) return false;
-    p.resize(slash);                                  // .../<pdev>
-    p += "/driver";
-    char link[PATH_MAX];
-    ssize_t n = readlink(p.c_str(), link, sizeof(link) - 1);
-    if (n < 0) return false;
-    link[n] = '\0';
-    const char* drv = strrchr(link, '/');
-    drv = drv ? drv + 1 : link;
-    if (strlen(drv) >= UDC_NAME_LENGTH_MAX) return false;
+    std::string drv = udc_uevent_name(inst);
+    if (drv.empty()) drv = udc_pdev_driver(inst);
+    if (drv.empty() || drv.size() >= UDC_NAME_LENGTH_MAX) return false;
 
     memset(init->driver_name, 0, UDC_NAME_LENGTH_MAX);
     memset(init->device_name, 0, UDC_NAME_LENGTH_MAX);
-    memcpy(init->driver_name, drv, strlen(drv));
+    memcpy(init->driver_name, drv.c_str(), drv.size());
     memcpy(init->device_name, inst.c_str(), inst.size());
     return true;
 }
@@ -171,29 +197,37 @@ static bool ep0_send_string(UsbRawSession& s, int index, int wLength) {
 
 // GET_DESCRIPTOR 描述符字节源: 设备 / 限定符 / 配置 (含 other-speed 的类型字节
 //   翻转, USB 2.0 §9.6.4) / 报告描述符 (类描述符经标准 GET_DESCRIPTOR 取,
-//   HID 1.11 §7.1)。返回字节数; 不认识的类型与设备未定义的描述符返回 -1
-//   (交 STALL)。
-static int desc_bytes(const UsbRawDeviceDef& d, const usb_ctrlrequest& c, uint8_t* out) {
+//   HID 1.11 §7.1)。返回 true 时长度经出参给出; 返回 false = 本表没有这个描述符
+//   (不认识的类型, 或设备未定义它), 调用方照"本表不接"STALL。这个判断留在本地:
+//   应答路径的长度字段是 __u32, 拿 −1 当"不认识"送进去会变成 0xFFFFFFFF, 等于把
+//   拒绝的理由寄在"内核会驳回一个非法长度"上。未定义的描述符回 STALL 是规范
+//   允许的答复 (与下面仅全速设备对限定符的处理同一口径)。
+static bool desc_bytes(const UsbRawDeviceDef& d, const usb_ctrlrequest& c,
+                       uint8_t* out, int* len) {
     switch (c.wValue >> 8) {
     case USB_DT_DEVICE:
         memcpy(out, &d.device, USB_DT_DEVICE_SIZE);
-        return USB_DT_DEVICE_SIZE;
+        *len = USB_DT_DEVICE_SIZE;
+        return true;
     case USB_DT_DEVICE_QUALIFIER:
-        if (!d.qualifier) return -1;                  // 仅全速设备: 无限定符, 规范答复是 STALL
+        if (!d.qualifier) return false;               // 仅全速设备: 无限定符, 规范答复是 STALL
         memcpy(out, d.qualifier, sizeof(usb_qualifier_descriptor));
-        return (int)sizeof(usb_qualifier_descriptor);
+        *len = (int)sizeof(usb_qualifier_descriptor);
+        return true;
     case USB_DT_CONFIG:
     case USB_DT_OTHER_SPEED_CONFIG:
         memcpy(out, d.config, d.config_len);
         if ((c.wValue >> 8) == USB_DT_OTHER_SPEED_CONFIG)
             out[1] = USB_DT_OTHER_SPEED_CONFIG;           // 同一配置节, 仅类型字节按规范翻转
-        return d.config_len;
+        *len = d.config_len;
+        return true;
     case HID_DT_REPORT:
-        if (!d.report_desc) return -1;                // 非 HID 设备无报告描述符
+        if (!d.report_desc) return false;             // 非 HID 设备无报告描述符
         memcpy(out, d.report_desc, d.report_desc_len);
-        return d.report_desc_len;
+        *len = d.report_desc_len;
+        return true;
     default:
-        return -1;
+        return false;
     }
 }
 
@@ -202,12 +236,13 @@ static int desc_bytes(const UsbRawDeviceDef& d, const usb_ctrlrequest& c, uint8_
 //   循环特判 (状态阶段之后才 CONFIGURE, 见 set_configuration)。
 static bool standard_request(UsbRawSession& s, const usb_ctrlrequest& c) {
     uint8_t buf[USBRAW_DESC_MAX];
-    int len = -1;
+    int len = 0;
     switch (c.bRequest) {
     case USB_REQ_GET_DESCRIPTOR:
         if ((c.wValue >> 8) == USB_DT_STRING)
             return ep0_send_string(s, c.wValue & 0xff, c.wLength);
-        len = desc_bytes(*s.dev, c, buf);
+        if (!desc_bytes(*s.dev, c, buf, &len))
+            return false;                             // 表里没有这个描述符 → 本表不接 (STALL)
         break;
     case USB_REQ_GET_STATUS:
         buf[0] = 0; buf[1] = 0;                           // 设备=总线供电无远程唤醒 / 接口=0 / 端点=无 HALT
@@ -221,7 +256,7 @@ static bool standard_request(UsbRawSession& s, const usb_ctrlrequest& c) {
         buf[0] = 0;                                       // bAlternateSetting = 0 (唯一接口设置)
         len = 1;
         break;
-    case USB_REQ_SET_ADDRESS:                             // tegra-xudc 硬件自答; 再收到也零长度收尾
+    case USB_REQ_SET_ADDRESS:                             // 控制器自己应答 (本平台是 tegra-xudc); 若仍收到也零长度收尾
         len = 0;
         break;
     case USB_REQ_SET_INTERFACE:                           // 唯一接口设置, 零长度收尾
@@ -538,6 +573,96 @@ static void out_loop(UsbRawSession* s) {
     }
 }
 
+// ---- UDC 被占 (EBUSY) 的点名与自愈 ------------------------------------------
+// UDC 的两个 sysfs 名字 (现场从实例的链接推导, 不写死): unbind/bind 写的是 UDC 的
+//   平台设备名 (device 链接基名), 路径里是它的平台驱动名 (device/driver 链接基名;
+//   本平台是 tegra-xudc, dwc3 平台同样成立)。
+static bool udc_sysfs_names(std::string& pdev, std::string& drv) {
+    DIR* d = opendir("/sys/class/udc");
+    if (!d) return false;
+    struct dirent* de;
+    while ((de = readdir(d)) && de->d_name[0] == '.')
+        ;
+    std::string inst = de ? de->d_name : "";
+    closedir(d);
+    if (inst.empty()) return false;
+    char resolved[PATH_MAX];
+    if (!realpath(("/sys/class/udc/" + inst).c_str(), resolved)) return false;
+    std::string p = resolved;                         // .../<pdev>/udc/<inst>
+    size_t slash = p.rfind('/');  if (slash == std::string::npos) return false;
+    p.resize(slash);                                  // .../<pdev>/udc
+    slash = p.rfind('/');         if (slash == std::string::npos) return false;
+    p.resize(slash);                                  // .../<pdev>
+    slash = p.rfind('/');         if (slash == std::string::npos) return false;
+    pdev = p.substr(slash + 1);
+    char link[PATH_MAX];
+    const ssize_t n = readlink((p + "/driver").c_str(), link, sizeof(link) - 1);
+    if (n <= 0) return false;
+    link[n] = '\0';
+    const char* b = strrchr(link, '/');
+    drv = b ? b + 1 : link;
+    return !pdev.empty() && !drv.empty();
+}
+
+// EBUSY 的点名: 占着 UDC 的可以是三种东西 —— 内核 configfs 里遗留的 gadget 实例
+//   (setup_mouse.sh 写空它的 UDC 文件即解绑); 一个持有 /dev/raw-gadget 的进程
+//   (会话 open 即绑, 只有该进程退出才释放; configfs 那边怎么腾都无效); 以及一个
+//   **已死会话的内核残绑定** —— 进程在端点传输中途被杀时, 那条卡死的 dequeue 会把
+//   UDC 留在一个没有进程的会话上, 扫 /proc 扫不到任何人, configfs 也是空的, 唯一
+//   的恢复是把 UDC 的平台驱动解绑再绑回 (口径与出处见 AGENTS.md 的板端事实一节)。
+//   前两种在这里点得出来 (列出 pid / 指向脚本), 第三种以"排除法"呈现: 两种都查无
+//   时给出解绑/绑回命令, 人不用再翻文档。自身持着一份描述符 (会话已 open) 是既定
+//   事实, 排除自己。
+static void report_udc_holders() {
+    std::string pdev, drv;
+    const bool named = udc_sysfs_names(pdev, drv);
+    const std::vector<std::pair<int, std::string>> holders =
+        proc_fd_holders("/dev/raw-gadget", (int)getpid());
+    if (holders.empty()) {
+        std::cerr << "   未见持有 /dev/raw-gadget 的进程。两种可能:\n"
+                     "   · 内核 configfs 里遗留的 gadget 实例 → sudo bash scripts/setup_mouse.sh 解绑\n";
+        if (named)
+            std::cerr << "   · configfs 已空而仍 EBUSY: 上一个会话被杀时端点传输卡死在内核, UDC 挂在一个\n"
+                         "     已无进程的会话上 —— 解绑再绑回 " << drv << " 重建 (数秒, 不掉其它功能):\n"
+                         "     echo " << pdev << " | sudo tee /sys/bus/platform/drivers/" << drv << "/unbind\n"
+                         "     echo " << pdev << " | sudo tee /sys/bus/platform/drivers/" << drv << "/bind\n";
+        else
+            std::cerr << "   · configfs 已空而仍 EBUSY: 上一个会话被杀时端点传输卡死在内核, UDC 挂在一个\n"
+                         "     已无进程的会话上 —— 解绑再绑回 UDC 的平台驱动是唯一的恢复\n";
+        return;
+    }
+    std::cerr << "   UDC 归这些进程 (各自持有 /dev/raw-gadget, 直到它退出):\n";
+    for (const auto& h : holders)
+        std::cerr << "     pid " << h.first << ": "
+                  << (h.second.empty() ? "(命令行读不到)" : h.second) << "\n";
+    std::cerr << "   先停掉上面列出的进程 (kill <pid>) 再启动 —— configfs 解绑对它们无效\n";
+}
+
+// 第三种占用 (已死会话的内核残绑定) 的自愈: 判据是"没有任何进程持有 /dev/raw-gadget" ——
+//   活着的持有者一定有那个 fd, 扫得到; 反过来扫不到就只剩残绑定 (configfs 那一路归
+//   setup_mouse.sh, 它在每次启动前都会清)。做法就是上一条报文里的解绑/绑回 (dwc3 平台
+//   实测有效, 数秒、不掉其它功能; 强制解绑会让卡住的 ioctl 返回, 内核会因此留一条一次性
+//   oops 记录, 响但无碍)。root 部署形态 (systemd 服务) 直接写 sysfs; 非 root 时两个
+//   open 都失败, 按自愈不成立出去, 手工那条路照旧。
+static bool udc_strand_recover() {
+    if (!proc_fd_holders("/dev/raw-gadget", (int)getpid()).empty()) return false;
+    std::string pdev, drv;
+    if (!udc_sysfs_names(pdev, drv)) return false;
+    const std::string base = "/sys/bus/platform/drivers/" + drv + "/";
+    auto put = [&](const char* leaf) {
+        const int fd = open((base + leaf).c_str(), O_WRONLY);
+        if (fd < 0) return false;
+        const bool ok = write(fd, pdev.c_str(), pdev.size()) == (ssize_t)pdev.size();
+        close(fd);
+        return ok;
+    };
+    if (!put("unbind")) return false;
+    usleep(200 * 1000);
+    if (!put("bind")) return false;
+    usleep(500 * 1000);                       // 等 UDC 重新注册 (实测数秒内可再用)
+    return true;
+}
+
 // ---- 生命周期 --------------------------------------------------------------
 bool usbraw_start(UsbRawSession& s, const UsbRawDeviceDef& dev) {
     if (dev.config_len > USBRAW_DESC_MAX || dev.report_desc_len > USBRAW_DESC_MAX) {
@@ -567,17 +692,27 @@ bool usbraw_start(UsbRawSession& s, const UsbRawDeviceDef& dev) {
         return false;
     }
     if (ioctl(s.fd, USB_RAW_IOCTL_INIT, &init) < 0) {
-        std::cerr << "❌ raw_gadget INIT 失败: " << strerror(errno) << "\n";
+        const int e = errno;
+        std::cerr << "❌ raw_gadget INIT 失败: " << strerror(e) << "\n";
+        if (e == EBUSY) report_udc_holders();
         close(s.fd); s.fd = -1;
         return false;
     }
     if (ioctl(s.fd, USB_RAW_IOCTL_RUN, 0) < 0) {
-        const int e = errno;
+        int e = errno;
         std::cerr << "❌ raw_gadget RUN 失败: " << strerror(e) << "\n";
-        if (e == EBUSY)
-            std::cerr << "   UDC 被占: 先 sudo bash scripts/setup_mouse.sh 腾空 (解绑遗留 gadget, 停占用进程)\n";
-        close(s.fd); s.fd = -1;
-        return false;
+        if (e == EBUSY) {
+            report_udc_holders();
+            // 点完名再动手: 判据 (无持有者) 成立就把 UDC 的残绑定清掉, 然后**重试一次 RUN** ——
+            //   会话 INIT 过但没 RUN 过, 控制器重建后同一个 fd 可以再试 (试不成仍按失败出去,
+            //   不把状态弄得更糟: 手工那条路照旧)。
+            if (udc_strand_recover()) {
+                std::cerr << "   → 已解绑/绑回 UDC 的平台驱动 (清死会话残绑定), 重试 RUN\n";
+                if (ioctl(s.fd, USB_RAW_IOCTL_RUN, 0) == 0) e = 0;
+                else std::cerr << "   ⚠ 重试仍失败: " << strerror(errno) << "\n";
+            }
+        }
+        if (e != 0) { close(s.fd); s.fd = -1; return false; }
     }
     // 请求电流 = 配置节 bMaxPower 声明值 (uapi 单位 2mA, 与 bMaxPower 同单位;
     //   内核侧 usb_gadget_vbus_draw(2 × value) mA。传 mA 会请求 2 倍), 须在

@@ -7,13 +7,11 @@
 读取时解析到守卫里的有效默认值, 见到的是值而不是字面量。唯一的另一处脚本写回是固件经
 -S 的标定回写机制。
 """
-import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
-
-from . import config
 
 VAR_RE = re.compile(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
 SCRIPT_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -23,10 +21,23 @@ OUTPUT_MODES = ("hid", "pad", "p5g")
 #   否则 UI 看到的是 ${CLASS_ID:-0} 这样的字面量而不是 0。
 _GUARD_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-?(.*)\}$", re.S)
 
+# 文本类值 (设备匹配子串 / 模型与输出目录路径) 里在**启动脚本**中有特殊含义的字符。值写回时落在
+#   行内原有的双引号里, 而双引号内 `$(…)`/反引号照旧执行、引号与反斜杠本身能让值越出引号 ——
+#   一次网页保存就成了往用户的启动脚本里落笔任意 shell 片段; 控制字符更直接: 换行能在脚本里
+#   长出新的一行; `#` 与空白一起构成行内注释的判据, 会把值的后半截吃掉。
+#   判据是**排除**而不是白名单: 中文目录名 (`dataset/<游戏名>/`) 与带空格的目录是合法部署形态,
+#   它们在双引号里原样成立, 只有上列字符才有语义。非 ASCII 字节不在此列 (shell 只对 ASCII 的
+#   元字符有解释)。
+_VALUE_UNSAFE_RE = re.compile(r"""[\x00-\x1f\x7f"'`$\\#;|&<>(){}[\]*?!~]""")
+
 # 参数定义: 类型/范围与服务端校验 (与 CLI/固件钳制一致, 双保险)
 PARAM_DEFS = {
     "model":           dict(kind="path",  default=None),
-    "class_id":        dict(kind="int",   lo=0, hi=255, default=0),
+    # 目标类别 -c: 固件**不钳制**它, 负数 = 不筛类别 (固件侧即 target_cls < 0 直通),
+    #   模板里写着 CLASS_ID=-1 就是这个用法。故下界是 -1: 把它钳到 0 会让面板启动
+    #   (传 -c 0 = 只留类 0) 与直跑脚本 (不筛类别) 变成两件事 —— 而脚本是唯一事实源。
+    #   上界 255 是标签号的防误输入带。
+    "class_id":        dict(kind="int",   lo=-1, hi=255, default=0),
     "conf":            dict(kind="float", lo=0.0, hi=1.0, default=0.5),
     "y_offset":        dict(kind="float", lo=0.0, hi=100.0, default=65.0),
     "cam_dev":         dict(kind="str",   default="Asus"),
@@ -196,15 +207,26 @@ def parse_script(path: Path, root: Path):
     return params
 
 
-def validate_params(user: dict, root: Path, partial: bool = False) -> dict:
-    """UI 提交的参数 → 白名单化 + 类型化 + 钳制后的参数集 (非法项回退默认)。
+def validate_params(user: dict, root: Path, partial: bool = False):
+    """UI 提交的参数 → 白名单化 + 类型化 + 钳制后的参数集 + 没落笔的项。
 
     partial=True 只回传提交里出现的键 (逐项校验后就地夹取), 用于【保存】的补丁语义:
     没提交的键保持脚本现值, 不套默认值 —— 否则一次只改 spd 的提交会把其余 VAR 全部
-    打回默认。"""
+    打回默认。
+
+    返回 (params, rejected)。rejected = [{key, value, reason}] 是**提交了却没有写回脚本**
+    的项: 补丁语义里"没进 params 的键保持脚本现值"对没提交的键是正确行为, 对提交了却被拒
+    的值就不是 —— 调用方把它原样放进响应, 页面才会说出"这一项没写", 而不是给一句成功的
+    假话。被判非法的值一律不写 (回退默认或保持现值), 绝不按字面落进脚本。"""
     out = {} if partial else {k: d["default"] for k, d in PARAM_DEFS.items()}
+    rejected = []
+
+    def _reject(key, value, reason):
+        rejected.append({"key": key, "value": str(value), "reason": reason})
+
     for k, v in (user or {}).items():
         if k not in PARAM_DEFS:
+            _reject(k, v, "未知参数 (不在参数白名单里)")
             continue
         d = PARAM_DEFS[k]
         try:
@@ -216,19 +238,23 @@ def validate_params(user: dict, root: Path, partial: bool = False) -> dict:
                 out[k] = bool(v)
             elif d["kind"] == "enum":
                 out[k] = v if v in d["choices"] else d["default"]
-            elif d["kind"] == "path":
-                s = str(v or "").strip()
-                if s and ".." not in Path(s).parts:
-                    out[k] = _relativize(Path(s), root)
-            elif d["kind"] == "dsdir":
-                s = str(v or "").strip()
-                if s and ".." not in Path(s).parts:
-                    out[k] = _relativize(Path(s), root)
             else:
-                out[k] = str(v).strip()
+                s = str(v or "").strip()
+                if _VALUE_UNSAFE_RE.search(s):
+                    _reject(k, s, "值含引号/命令替换/控制字符等在启动脚本里有特殊含义的字符")
+                elif d["kind"] in ("path", "dsdir"):
+                    if not s:
+                        _reject(k, s, "空值不写回: 脚本里那一行保持现值 "
+                                      "(不能把已有路径/输出目录抹成空串)")
+                    elif ".." in Path(s).parts:
+                        _reject(k, s, "路径不能含 .. (会越出部署根)")
+                    else:
+                        out[k] = _relativize(Path(s), root)
+                else:
+                    out[k] = s
         except (TypeError, ValueError):
-            pass
-    return out
+            _reject(k, v, "不是 %s 类型的值" % d["kind"])
+    return out, rejected
 
 
 # ---------- 脚本写回 (脚本 = 唯一事实源) ----------
@@ -272,10 +298,24 @@ def _fmt_value(key: str, val, root: Path) -> str:
     return str(val)
 
 
+# 面板自身的写者互斥: 服务按契约是单进程 (uvicorn 单 worker), 而同步端点由线程池并发服务 ——
+#   一把进程内锁让两个保存请求严格串行, 于是"两个面板保存"这一类竞争根本不存在 (临时名撞车、
+#   后写者整段抹掉前写者都在这里关掉)。固件的回写是另一个进程, 锁管不到, 那一路靠重命名前的
+#   重读比对 (见 write_script_params)。
+_WRITE_LOCK = threading.Lock()
+
+# 读-改-写的重读重试次数: 锁管不到的那个对手方 (固件经 -S 的标定回写, 见 src/core/calib.cu)
+#   每次重落都把自己那一行叠到对方刚写下的新底稿上, 而对方自己也可能正在重试。3 = 本写者
+#   + 对手方一次 + 对手方自身的一次重试; 用尽即抛错给调用方: 既不静默丢更新, 也不在持续
+#   竞争下活锁。
+_RMW_ATTEMPTS = 3
+
+
 def write_script_params(path: Path, params: dict, root: Path) -> None:
     """把 params 原子写回脚本头部的 VAR=value 块。
 
-    只改目标变量的值: 行内注释、引号风格、其余每一行逐字保留;
+    只改目标变量的值: 行内注释、引号风格、其余每一行逐字保留; 行尾统一成 LF (触碰行由值重建、
+    不带 CR, 保留 CRLF 会得到两种行尾混排的脚本);
     脚本里缺失的变量追加到最后一个已知变量行之后; 执行位不变。
 
     两条例外规则, 都是"不破坏脚本"优先:
@@ -284,11 +324,43 @@ def write_script_params(path: Path, params: dict, root: Path) -> None:
       保存后仍然成立。
 
     权限/属主随原子替换一起带回来: 服务通常以 root 跑, 不还属主的话一次保存就把脚本变成
-    root 所有, 用户 SSH 上就再也改不动自己的启动脚本了。"""
+    root 所有, 用户 SSH 上就再也改不动自己的启动脚本了。
+
+    并发 (脚本的另一个写者是固件经 -S 的标定回写, 见 src/core/calib.cu): 三层, 各管一段。
+    ①临时名带本写者的身份 (pid + 线程) —— 固定名会让两个写者在重命名前共用同一个临时文件,
+    两份内容互相穿插; 固件的回写由唯一线程驱动, pid 就是身份, 这里多带的线程标识与下面的锁
+    一起把"面板自己撞自己"完全关掉, 也让它留下的临时文件名能看出是谁写的 (板端实测 20 轮并发
+    写: 每轮两个在飞写者的临时路径互不相同)。②进程内锁 (_WRITE_LOCK): 服务按契约单进程, 而
+    同步端点由线程池并发服务; 锁把"读现值 → 落笔"整段串行, 板端 40 轮两个并发 PUT
+    /api/profiles/<stem> 两项都落笔 40/40 —— **前提是调用方交进来的是补丁** (api.py 的 PUT 就
+    这么做)。先取现值、在锁外合并、再交全量参数是另一条被实测否掉的路: 那段合并落在锁外, 两个
+    并发保存各拿一份旧现值, 后写者抹掉前写者的改动 (同样 20 轮并发 PUT: 两项都落笔 0 轮);
+    把这把锁换成空实现、只压函数级并发写, 30 轮里 11 轮只剩后写者那一行 (最后一次读原文件与
+    重命名之间本线程要重新拿回 GIL, 对面正好在这段里完成重命名)。③跨进程那一侧锁管不到, 靠
+    重命名前的重读比对: 写临时文件之后、重命名之前再读一次原文件, 内容变了就换新底重来 (用尽
+    _RMW_ATTEMPTS 抛错, 本写者要么落笔要么明说失败)。比对紧贴重命名, 残留窗口只剩这两步
+    之间, 而它仍不是零: 板端实测 20 轮强制两个进程同时写同一 profile, 12 轮双方都落笔, 8 轮
+    一方的改动被对方的重命名覆盖 (40 次调用没有一次比对来得及看见对方的改名 —— 两个写者
+    同刻起跑、耗时也相同, 时间线因此对得上)。这一格是乐观比对法固有的, 关不掉
+    (见 webui/README.md)。
+    """
+    with _WRITE_LOCK:
+        for _ in range(_RMW_ATTEMPTS):
+            if _write_once(path, params, root):
+                return
+        raise OSError("脚本在读-改-写窗口内被连续改动 %d 次: 本次保存未落笔, 请重新保存"
+                      % _RMW_ATTEMPTS)
+
+
+def _write_once(path: Path, params: dict, root: Path) -> bool:
+    """一次读-改-写: True = 已重命名落笔, False = 窗口内被对方改过 (调用方换新底重来)。"""
     st = path.stat()
     raw = path.read_bytes()
     has_bom = raw.startswith(b"\xef\xbb\xbf")
-    text = raw.decode("utf-8-sig", errors="replace")
+    # 行尾统一成 LF: 触碰行的字面量由值重建 (不带 CR), 照原样保留其余行的 CRLF 会得到两种
+    #   行尾混排的脚本。CRLF 在这里本就是异常 (仓库用 .gitattributes 强制 LF), 归一化是写回
+    #   的一部分而不是顺带效果。
+    text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
     trailing_nl = text.endswith("\n")
     body = text[:-1].split("\n") if trailing_nl else text.split("\n")
 
@@ -341,14 +413,19 @@ def write_script_params(path: Path, params: dict, root: Path) -> None:
 
     out = "\n".join(body) + ("\n" if trailing_nl else "")
     data = (b"\xef\xbb\xbf" if has_bom else b"") + out.encode("utf-8")
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name("%s.tmp.%d.%d" % (path.name, os.getpid(),
+                                           threading.get_ident()))
     tmp.write_bytes(data)
+    if path.read_bytes() != raw:             # 比对紧贴重命名: 见 write_script_params 的并发说明
+        tmp.unlink()
+        return False
     os.replace(tmp, path)
-    os.chmod(path, st.st_mode)           # tmp 是新文件, 执行位要显式带回来
+    os.chmod(path, st.st_mode)               # tmp 是新文件, 执行位要显式带回来
     try:
         os.chown(path, st.st_uid, st.st_gid)
     except (AttributeError, OSError):
-        pass                             # 非 root 且文件不属自己: 保持现状, 不改写流程结果
+        pass                                 # 非 root 且文件不属自己: 保持现状, 不改写流程结果
+    return True
 
 
 def _same(a, b) -> bool:

@@ -66,6 +66,13 @@ def xread(path, binary=False):
     except OSError:
         return None
 
+def lsdir(path):
+    """目录项列表; 目录不存在时按空表返回 (与存在但为空同一条判定)"""
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
 def main():
     print("== P5 General 加密狗探针 (VID %04X PID %04X) ==" % (VID, PID))
     checks = 0
@@ -111,7 +118,7 @@ def main():
     checks += 1
 
     # evdev 附属节点 (pad_input 排除项的存在性确认)
-    evs = [e for e in os.listdir("/dev/input") if e.startswith("event")]
+    evs = [e for e in lsdir("/dev/input") if e.startswith("event")]
     info("/dev/input 下 event* 共 %d 个 (加密狗的摇杆节点已被 pad_input 按 VID/PID 排除)" % len(evs))
 
     def get_feature(rid, n, label):
@@ -185,7 +192,7 @@ def main():
     os.close(fd)
 
     # ⑥ 设备侧就绪度
-    if os.path.exists("/dev/raw-gadget") and os.listdir("/sys/class/udc"):
+    if os.path.exists("/dev/raw-gadget") and lsdir("/sys/class/udc"):
         ok("设备侧: /dev/raw-gadget 与 UDC 就绪 (插 PS5 的口)")
         checks += 1
     else:

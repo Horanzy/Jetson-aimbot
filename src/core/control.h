@@ -13,7 +13,11 @@
 
 // ========================= 跟踪滤波器 (Smith 预测器, dt 归一) =========================
 const float PRED_ALPHA0   = 0.50f;                   // 位置增益 @120fps; 实际 α=ALPHA0·dt/DT0 (帧率无关)
+const float PRED_ALPHA_MAX = 0.90f;                  // α 饱和上限 (AGENTS 伪码 α=min(.9,·)): 帧率高于参考时
+                                                     //   增益不再随 dt 归一比线性上涨
 const float PRED_BETA0    = 0.03f;                   // 速度增益 @120fps; 实际 β=BETA0·dt/DT0 (0.03 = 失配带边缘余量)
+const float PRED_BETA_MAX  = 0.60f;                  // β 饱和上限 (AGENTS 伪码 β=min(.6,·)); 重建旗标保持
+                                                     //   时长的分母以同一上限封顶 — 两处必须同值
 const float PRED_L_COMP   = 1.10f;                   // Smith 过补偿系数 (>1 帮欠补偿侧 L真>L̂, 危险方向)
 const float PRED_DT0      = 1000.0f / 120.0f;        // 增益归一参考帧周期
 const float TRACK_JUMP_GATE = 100.0f;                // 创新超此值 → 重置滤波器
@@ -48,6 +52,12 @@ const uint16_t SIDE_KEY2 = 0x08;                     // 侧键1
 const uint16_t BOTH_SIDE_KEYS = SIDE_KEY | SIDE_KEY2; // 双侧键: 标定触发
 
 const int KEEP_ALIVE_MS = 200;                       // 松开触发键后保持自瞄的时间
+
+// 单拍指令的硬上限 (counts, hid 落点): 120 counts/拍 @1kHz = 120 px/ms (hid 基线
+//   1 px/count), 而出厂速度帽 -x 2000 px/s 只有 2.0 px/ms —— 它是帽的 60 倍, 故这不是
+//   控制带而是失控保护: 只有积分器飞掉才撞得到, 撞到也只是让单份报告不成一次瞬移。
+//   取 120 = 便于读的整百值 (选择规则); 它不参与"追不追得上"的约束 (那是 -x 的活)。
+const int CMD_COUNT_CLAMP = 120;
 
 // 控制拍 (周期 TICK_MS): 把自瞄指令 (counts) 与标定激励序列合成进 HID 报文的
 //  位移字节; 纯透传 (-a n / 热参 aim=0) 时不注入。cam_fps 用于丢帧期前馈衰减的
