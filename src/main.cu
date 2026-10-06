@@ -178,8 +178,7 @@ int main(int argc, char* argv[]) {
         else if (arg=="-h"||arg=="--help") {
             std::cout<<"用法: "<<argv[0]<<" [自瞄选项] [采集选项]\n"
                 "\n自瞄选项:\n"
-                "  -m <路径>  模型       -c <ID>   类别 (-1=不筛)  -t <阈值> 置信度
-"
+                "  -m <路径>  模型       -c <ID>   类别 (-1=不筛)  -t <阈值> 置信度\n"
                 "  -y <偏移>  部位       -d <采集卡> 名字或 /dev/videoN\n"
                 "  -f <帧率>  120/60     -x <速度> 最大px/s\n"
                 "  -l <L>     初始延迟\n"
