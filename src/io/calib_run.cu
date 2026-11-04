@@ -322,7 +322,7 @@ CalResult cal_fit(CalMode mode, const std::deque<CalibSample>& hist,
         bool has = false;
         for (const auto& sg : plan)
             if (sg.pause && sg.axis == a && sg.begun && !sg.skipped) { has = true; break; }
-        if (!has) { r.sigma[a] = 0.0f; r.sigma_n[a] = 0; continue; }
+        if (!has) { r.sigma[a] = CAL_SIGMA_FLOOR_PX; r.sigma_n[a] = 0; continue; }
         std::vector<float> nz, nresp, nstat;
         for (const auto& sg : plan) {
             if (!sg.pause || sg.axis != a || !sg.begun || sg.skipped) continue;

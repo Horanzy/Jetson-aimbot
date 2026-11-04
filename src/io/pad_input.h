@@ -23,10 +23,12 @@ enum PadBtn : uint16_t {
     PADBTN_L3    = 1u << 9,  PADBTN_R3    = 1u << 10,
     PADBTN_DPAD_UP    = 1u << 11, PADBTN_DPAD_DOWN = 1u << 12,
     PADBTN_DPAD_LEFT  = 1u << 13, PADBTN_DPAD_RIGHT = 1u << 14,
-    // 触摸板按下 (PS5 语义): 物理手柄没有这个键 — 由"分享/上传"一类键代位
-    //   (实测 G7 Pro 的分享键报在**第二接口**: 摇杆节点无事件, 键盘节点报
-    //   KEY_SYSRQ = 99, 见 pad_extra_key_bit)。XInput 线格式 (pad 模式) 没有这个
-    //   位, 该键在 360 手柄的报文里无落点, 只在未来的 P5G 后端有意义。
+    // 触摸板按下 (PS5 语义): 物理手柄没有这个键 — 由别的键代位, 两扇门 (io/pad_input):
+    //   摇杆节点的 BTN_SELECT (Xbox 布局 View/截图小键, 部署手柄的用法) 与兄弟键盘
+    //   接口的 KEY_SYSRQ (实测 G7 Pro 的分享键报在第二接口: 摇杆节点无事件, 键盘节点
+    //   报 KEY_SYSRQ = 99, 见 pad_extra_key_bit)。XInput 线格式 (pad 模式) 没有这个
+    //   位, 该键在 360 手柄的报文里落回 Back(View) — 这颗物理键天生的含义; 在 p5g
+    //   后端则发成触摸板按下。
     PADBTN_TOUCH = 1u << 15,
 };
 

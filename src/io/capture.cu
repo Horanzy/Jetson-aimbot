@@ -242,16 +242,20 @@ void ai_thread(std::string model_path, int target_cls,
         }   // !cal_collecting
 
         float best_dist=1e9f,best_dx=0,best_dy=0; bool found=false;
+        float best_bw=0,best_bh=0;   // 选中检测框的宽/高 (控制拍按 smooth% 导开火期瞄准框)
         if (!cal_collecting)
         for (auto& d:filtered) {
             float ty=d.cy+d.h*(0.5f-y_off_pct/100.0f);
             float dx=d.cx-cx0, dy=ty-cy0, dist=std::sqrt(dx*dx+dy*dy);
-            if (dist<best_dist&&dist<fov_r) { best_dist=dist;best_dx=dx;best_dy=dy;found=true; } }
+            if (dist<best_dist&&dist<fov_r) {
+                best_dist=dist;best_dx=dx;best_dy=dy;found=true;
+                best_bw=d.w;best_bh=d.h; } }
 
         auto now=std::chrono::steady_clock::now();
         // 自身运动换算的账本来源与逐轴比例在 estimator_step 内部按输出模式取
         //   (一次快照, 见 core/estimator.cu)
-        float dt=estimator_step(est,now,found,best_dx,best_dy,l_est,max_v);
+        float dt=estimator_step(est,now,found,best_dx,best_dy,
+                                best_bw,best_bh,l_est,max_v);
 
         if (cal_collecting) {
             // 640 居中裁切 → 灰度 → 半分辨率 320 相关域 → 3×3 块一维投影相位相关

@@ -52,6 +52,10 @@ PARAM_DEFS = {
     "pad_dump":        dict(kind="bool",  default=False),
     "aim_key":         dict(kind="enum",  choices=("fire", "ads", "both"), default="both"),
     "aim_enabled":     dict(kind="bool",  default=True),
+    # 开火期瞄准框 (竖直死区高度 %) 与追踪超前 (% 检测框尺寸): 两个全局值 (不按输出
+    #   模式分槽), 夹取带与固件 core/state.h 的 smooth_clamp/lead_clamp 同一份。
+    "smooth":          dict(kind="int",   lo=0, hi=100, default=25),
+    "lead":            dict(kind="int",   lo=0, hi=50, default=5),
     "fov":             dict(kind="float", lo=10.0, hi=1000.0, default=150.0),
     "preview":         dict(kind="bool",  default=False),
     "capture_enabled": dict(kind="bool",  default=False),
@@ -82,7 +86,8 @@ for _m in OUTPUT_MODES:
 #   改的是下次启动的取值, 不外发热参。
 HOT_WIRE_KEYS = {"conf": "t", "y_offset": "y", "max_speed": "x", "fov": "fov", "aim_key": "k",
                  "aim_enabled": "aim", "cap_fire": "cap_fire", "cap_det": "cap_det",
-                 "cap_auto": "cap_auto", "pad_trig_thr": "padthr"}
+                 "cap_auto": "cap_auto", "pad_trig_thr": "padthr",
+                 "smooth": "smooth", "lead": "lead"}
 
 
 def mode_spd_keys(mode) -> dict:
@@ -102,6 +107,7 @@ SCRIPT_VARS = {
     "PAD_TRIG_THR": "pad_trig_thr",                      # pad/p5g: -T (热参 padthr)
     "PAD_DUMP": "pad_dump",                              # pad/p5g: --pad-dump
     "AIM_KEY": "aim_key", "AIM_ENABLED": "aim_enabled", "PREVIEW": "preview",
+    "SMOOTH": "smooth", "LEAD": "lead",                 # 开火期瞄准框 / 追踪超前 (全局值)
     "CAPTURE": "capture_enabled", "CAP_FIRE": "cap_fire", "CAP_DET": "cap_det",
     "CAP_AUTO": "cap_auto", "OUT_DIR": "capture_dir", "FIRE_MS": "fire_ms",
     "AUTO_S": "auto_s", "COOLDOWN_MS": "cooldown_ms", "JPEG_Q": "jpeg_q",

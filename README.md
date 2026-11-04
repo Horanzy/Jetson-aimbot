@@ -31,8 +31,8 @@ src/       CUDA/C++ source — main.cu (entry) + core/ (shared state, control la
            USB device stack + the mouse, Xbox 360 pad and P5 General pad device definitions,
            hot params)
 scripts/   compile.sh / convert.sh (ONNX→engine) / setup_mouse.sh (raw_gadget setup) /
-           game/template.sh.example / test/ (uinput pad e2e, Windows XInput probe, key probe,
-           P5 General dongle bring-up probe)
+           game/template.sh.example / test/ (uinput pad e2e,
+           Windows XInput probe, key probe, P5 General dongle bring-up probe)
 docs/      p5general/ — the P5 General wire protocol (zh-CN/en), transcribed from the
            GP2040-CE reference firmware and hardware-verified against the real dongle
 arena/     pure-Python control-law simulator + benchmark suite
@@ -65,6 +65,7 @@ launches; the WebUI reads the guard's effective value, not its literal text.
 | `P5G_SPDX` `P5G_SPDY` `P5G_ADS_SPDX` `P5G_ADS_SPDY` | `--spd` / `--ads-spd` | p5g slot: the same four for the PS5 channel |
 | `MAX_SPEED` | `-x` | crosshair speed cap px/s (derivation in the template) |
 | `AIM_KEY` / `AIM_ENABLED` / `FOV_R` / `PREVIEW` | `-k` / `-a` / `-r` / `-v` | trigger key, mouse takeover, FOV radius, preview |
+| `SMOOTH` / `LEAD` | `--smooth` / `--lead` | aim policy (global, not per output slot): fire-time deadband height % of the detection bbox and tracking lead % of the bbox; `0` = off (hot params `smooth`/`lead`) |
 | `CAPTURE` `CAP_FIRE` `CAP_DET` `CAP_AUTO` `OUT_DIR` `FIRE_MS` `AUTO_S` `COOLDOWN_MS` `JPEG_Q` | `-o` `-e` `-F` `-A` `-C` `-q` | training-data collection |
 
 **Each output mode owns a slot of five values** (one delay + four ratios), and switching
@@ -73,6 +74,17 @@ firmware writes a calibration back only into that slot's delay VAR, and the WebU
 saves only the current mode's slot. The slots are not interchangeable, which is why they exist: the
 same ratio number means different speeds under the two bases below, and each mode's loop delay is
 its own physical quantity (`p5g` adds the dongle's signing round trip to it).
+
+Two global aim-policy values sit on top of the law and only shape **where within the detected body** the
+crosshair is held — the lock's far field (large errors, flicks, the delay-mismatch band) is untouched. The
+**fire-time aim box** (`--smooth`, a soft deadband whose vertical height is a % of the detection bbox,
+horizontal width = half) stops the law from treating each bullet's recoil kick as an independent step:
+inside the box the error is pulled to the centre at half gain (a tendency, never a lazy dead zone), outside
+the gain is 1. The **tracking lead** (`--lead`, % of the bbox) shifts the aim point ahead of a moving target
+along its **absolute** screen velocity — the estimator's own-motion-subtracted target velocity, never the
+crosshair's relative motion, since a bullet does not turn because the crosshair did — and the last step pins
+the aim point's absolute position inside the YOLO box (an overrun lands on the edge; no aggressive ballistic
+lead). Both are hot parameters and per-game script values.
 
 The per-game feel is the four integer ratios of the active slot — there is no per-axis sensitivity
 entry, no second gain and no curve coefficient. Each ratio is an inverse factor on the effective gain
@@ -85,8 +97,9 @@ compensation all consume the same per-axis effective gain, so they cannot desync
 
 The binary opens a **localhost-only** UDP channel (`127.0.0.1:47700`, datagrams of
 `key=value;key=value`) so a running instance can be retuned without a restart. Whitelisted keys —
-`t` `y` `x` `fov` `padthr` `spdx` `spdy` `adsspdx` `adsspdy` `k` `aim` `cap_fire` `cap_det`
-`cap_auto` — are clamped by the firmware as well, so the sender is never trusted; `padcalib=1`
+`t` `y` `x` `fov` `padthr` `smooth` `lead` `spdx` `spdy` `adsspdx` `adsspdy` `k` `aim` `cap_fire`
+`cap_det` `cap_auto` — are clamped by the firmware as well, so the sender is never trusted;
+`padcalib=1`
 requests one calibration round (consumed once; a request arriving mid-run is logged and dropped,
 never re-entrant). Structural constants (PM/ζ/FF gain/CUSUM thresholds) are compile-time and
 deliberately absent from the wire. Every applied key is echoed as a `[热参] …` log line; the full
