@@ -398,7 +398,7 @@ class InstanceManager:
         self.steps[1]["status"] = "ok"
         self.steps[1]["detail"] = out[-160:]
         # ③ aimbot
-        self.steps[2]["status"] = "running"
+        self._set_step(2, "running", "")
         if self._check_user_stop():
             return
         try:
@@ -406,8 +406,7 @@ class InstanceManager:
                                     stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, cwd=str(root))
         except OSError as e:
-            self.steps[2]["status"] = "fail"
-            self.steps[2]["detail"] = str(e)
+            self._set_step(2, "fail", str(e))
             return self._finish_error("无法启动 aimbot: %s" % e)
         with self._lock:
             self._proc = proc
@@ -416,6 +415,17 @@ class InstanceManager:
             self.started_at = time.time()
         self._append_log("✅ aimbot 已启动 (pid %d)" % proc.pid)
         threading.Thread(target=self._pump, args=(proc,), daemon=True).start()
+
+    def _set_step(self, idx: int, status: str, detail: str) -> None:
+        """补写启动序列第 idx 步的结论 (调用方已持锁)。
+
+        steps 会被认领与停止两条收尾路径**整体换掉** (换成单元素表: 那时"启动的第 N 步"
+        这个概念已经不存在), 而 _pump 的收尾与它们在时间上互斥、顺序却不保证 (停止的
+        兜底收尾要等 1s)。所以这里按长度守卫 —— 收尾账目绝不能因为列表换了形状而抛异常:
+        抛掉的是这次运行的退出码与历史, 也就是用户唯一能看到原因的地方。"""
+        if 0 <= idx < len(self.steps):
+            self.steps[idx]["status"] = status
+            self.steps[idx]["detail"] = detail
 
     def _check_user_stop(self) -> bool:
         """启动序列中途被叫停 → 干净回退到 stopped。"""
@@ -436,8 +446,7 @@ class InstanceManager:
             self.error = msg
             self.ended_at = time.time()
             self.abnormal = True
-            self.steps[2]["status"] = "fail"
-            self.steps[2]["detail"] = msg
+            self._set_step(2, "fail", msg)
             self._append_log("✗ " + msg)
 
     def _pump(self, proc: subprocess.Popen) -> None:
@@ -488,15 +497,12 @@ class InstanceManager:
             self.abnormal = (not self._user_stop) and rc != 0
             duration = (self.ended_at - self.started_at) if self.started_at else 0
             if self._user_stop:
-                self.steps[2]["status"] = "ok"
-                self.steps[2]["detail"] = "用户停止 (退出码 %s)" % rc
+                self._set_step(2, "ok", "用户停止 (退出码 %s)" % rc)
             elif rc == 0:
-                self.steps[2]["status"] = "ok"
-                self.steps[2]["detail"] = "正常退出"
+                self._set_step(2, "ok", "正常退出")
             else:
-                self.steps[2]["status"] = "fail"
                 sig = (" (信号 %s)" % self.exit_signal) if self.exit_signal else ""
-                self.steps[2]["detail"] = "异常退出: rc=%s%s" % (rc, sig)
+                self._set_step(2, "fail", "异常退出: rc=%s%s" % (rc, sig))
             self._push_history({
                 "ts": self.ended_at, "profile": self.profile,
                 "display_name": self.display_name,
@@ -526,6 +532,9 @@ class InstanceManager:
             self.state = "exited"
             self.ended_at = time.time()
             self.pid = None
+            # 兜底收尾同时注销进程句柄: 于是 _pump 的收尾 (它判"句柄还是不是自己") 让位,
+            #   两条收尾路径互斥 —— 否则 1s 之后才醒来的 _pump 会往已被换掉的 steps 上写账
+            self._proc = None
             self.exit_code = None
             self.exit_signal = signal.SIGTERM
             self.abnormal = False
@@ -586,7 +595,14 @@ class InstanceManager:
         return True
 
     def kill_all(self, root: Path) -> int:
-        """杀掉所有 aimbot 进程 (启动前清场)。返回杀掉的数量。"""
+        """杀掉所有 aimbot 进程 (启动前清场)。返回杀掉的数量。
+
+        SIGTERM 之后等的完成判据是**实例锁释放**而不是 /proc 项消失: 锁由内核在持锁
+        进程彻底退出时释放, 而 /proc 项在"已死未收尸"的状态下仍在 —— 等后者会把早已
+        交出资源的进程等满整个宽限再补一刀无意义的 SIGKILL。锁判不了时 (非 root 部署,
+        锁文件打不开) 退回 /proc 判据。宽限 5s 后锁仍被占才升级 SIGKILL —— 固件自己
+        的接管路径对同一场等待给 3s (core/proc_util.cu 的 INSTANCE_TERM_GRACE_MS:
+        本库正常停机实测亚秒级, 3s 已是一个量级以上的余量), 面板是另一条路, 多给一档。"""
         bin_path = str(root / "bin" / "aimbot")
         pids = find_aimbot_pids(bin_path)
         if not pids:
@@ -598,15 +614,19 @@ class InstanceManager:
             except OSError:
                 pass
         deadline = time.time() + 5
+        released = False
         while time.time() < deadline:
-            if not [p for p in pids if Path("/proc/%d" % p).exists()]:
+            lf = aimbot_lock_free()
+            if lf or (lf is None and not [p for p in pids if Path("/proc/%d" % p).exists()]):
+                released = True
                 break
             time.sleep(0.2)
-        for pid in pids:
-            try:
-                if Path("/proc/%d" % pid).exists():
-                    os.kill(pid, signal.SIGKILL)
-                    self._append_log("pid %d SIGTERM 未退, 已 SIGKILL" % pid)
-            except OSError:
-                pass
+        if not released:
+            for pid in pids:
+                try:
+                    if Path("/proc/%d" % pid).exists():
+                        os.kill(pid, signal.SIGKILL)
+                        self._append_log("pid %d SIGTERM 未退 (实例锁仍被占), 已 SIGKILL" % pid)
+                except OSError:
+                    pass
         return len(pids)

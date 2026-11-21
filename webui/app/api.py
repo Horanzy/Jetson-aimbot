@@ -508,10 +508,6 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(""), since: int = 0):
             if scan != last_scan:
                 last_scan = scan
                 msg["scan"] = scan
-            fh = S.inst.fps_hist_since(fps_i)
-            if fh:
-                msg["fps_new"] = {"from": fps_i, "items": fh}
-                fps_i += len(fh)
             # FPS 读数增量: 游标是**本连接**的状态, 而历史会被重启/认领清空 (下标回到 0) ——
             #   不清零则本连接的游标停在旧会话的条数上, 页面从此收不到新读数 (旧会话的条数
             #   比新会话长时永远收不到)。清零后 from=0, 前端按既有约定整表替换 (与重连同一条
@@ -521,6 +517,10 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(""), since: int = 0):
                 fps_ep = inst["fps_epoch"]
                 fps_i = 0
                 msg["fps_new"] = {"from": 0, "items": []}
+            fh = S.inst.fps_hist_since(fps_i)
+            if fh:
+                msg["fps_new"] = {"from": fps_i, "items": fh}
+                fps_i += len(fh)
             now = time.time()
             if now - last_tel >= 2.0:
                 last_tel = now

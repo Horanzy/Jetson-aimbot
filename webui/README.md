@@ -166,7 +166,8 @@ WebUI 要 1:1 复刻该环境，只有两条路：
 
 - 单实例不变量。状态机 `stopped → starting → running → exited`（退出码/信号/异常标记可查）。
 - **【启动】= 保存当前设置 → 清掉所有在跑实例（`/proc/*/exe` 精确匹配 `<根>/bin/aimbot`，
-  含 SSH 手跑的；SIGTERM → 5s 超时 SIGKILL）→ `jetson_clocks` → `setup_mouse.sh` → aimbot**。
+  含 SSH 手跑的；SIGTERM → 等实例锁释放（≤5s；锁判不了时退回 `/proc` 判据）→ 仍未释放才
+  SIGKILL）→ `jetson_clocks` → `setup_mouse.sh` → aimbot**。
   `jetson_clocks` 失败只警示继续（与脚本行为一致）；`setup_mouse.sh` 失败中止并把 stderr 显示出来。
   “重启” = 再点一次【启动】。
 - **【保存】**只持久化。有未保存改动时按钮高亮、切页/切 profile 提示。

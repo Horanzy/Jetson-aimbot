@@ -239,6 +239,8 @@ def main():
         # 成功: 只写本模式那一格, 且守卫写法原样保住 (值落在 ${...:-默认} 的默认位上)
         ok((l_var + '="${' + l_var + ":-") in after,
            "成功路径: 只回写本输出模式的延迟 VAR, 守卫写法保留 (%s)" % l_var)
+        ok("物理环路延迟" in text,
+           "成功路径: 轮次日志给出标定出的物理环路延迟")
         others = [v for v in ("HID_L_EST", "PAD_L_EST", "P5G_L_EST") if v != l_var]
         ok(all((v + '="${' + v + ":-60.0}\"") in after for v in others),
            "另两套输出的延迟槽逐字未动")
