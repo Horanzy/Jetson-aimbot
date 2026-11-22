@@ -518,6 +518,23 @@ def list_cameras() -> list:
     return cams
 
 
+def ft601_present() -> bool:
+    """USB 上是否存在自制 FT601 采集卡 (0403:601f); 只读 sysfs。"""
+    try:
+        entries = list(Path("/sys/bus/usb/devices").glob("*"))
+    except OSError:
+        return False
+    for d in entries:
+        try:
+            vid = (d / "idVendor").read_text(encoding="utf-8", errors="replace").strip()
+            pid = (d / "idProduct").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if vid == "0403" and pid == "601f":
+            return True
+    return False
+
+
 def list_dataset_dirs(root: Path) -> list:
     ds = root / "dataset"
     if not ds.is_dir():
