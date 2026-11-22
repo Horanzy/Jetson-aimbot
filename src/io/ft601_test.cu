@@ -4,6 +4,7 @@
 //    [2] packed YUV42210 → BGR 的 BT.709 limited 定点转换 (黑/白/中灰/红)
 //    [3] 行包组装: 任意分包边界、状态包/垃圾前缀重同步、640 行齐全才成帧
 //    [4] 不完整帧: 缺行、OVERRUN、重复行都被拒绝 (dropped 计数)
+//    [5] 跨帧/乱序: 帧号中途变化或行号乱序不得拼成一帧; 前一帧残缺时下一完整帧仍可取
 //  纯数据, 不打开 USB 设备。
 // ============================================================================
 
@@ -149,6 +150,67 @@ static void test_assembler() {
     CHECK(b.resyncs() > 0);
 }
 
+static void test_no_stitching() {
+    std::printf("[5] 跨帧/乱序不拼接\n");
+    {
+        // 帧 1 的前 320 行 + 帧 2 的后 320 行 (帧号在 320 处变): 不得拼成一帧
+        std::vector<std::vector<uint8_t>> got;
+        Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+            got.emplace_back(d, d + n);
+        });
+        for (int line = 0; line < 320; ++line) {
+            auto p = line_packet(1, (uint16_t)line, false, payload_for((uint16_t)line));
+            a.feed(p.data(), p.size());
+        }
+        for (int line = 320; line < FT601_CROP_H; ++line) {
+            auto p = line_packet(2, (uint16_t)line, false, payload_for((uint16_t)line));
+            a.feed(p.data(), p.size());
+        }
+        CHECK(got.empty());
+        CHECK(a.frames() == 0 && a.dropped() >= 1);
+    }
+    {
+        // 帧 1 缺后半, 帧 2 从行 0 完整开始: 只能得到帧 2, 且首尾字节是帧 2 的
+        std::vector<std::vector<uint8_t>> got;
+        Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+            got.emplace_back(d, d + n);
+        });
+        for (int line = 0; line < 320; ++line) {
+            auto p = line_packet(3, (uint16_t)line, false, payload_for((uint16_t)line));
+            a.feed(p.data(), p.size());
+        }
+        const auto b = full_frame(4);
+        feed_chunked(a, b, 1000);
+        CHECK(got.size() == 1);
+        CHECK(a.frames() == 1 && a.dropped() >= 1);
+        if (got.size() == 1) {
+            const auto p0 = payload_for(0);
+            const auto p639 = payload_for(FT601_CROP_H - 1);
+            CHECK(got[0][0] == p0[0]);
+            CHECK(got[0][(size_t)(FT601_CROP_H - 1) * FT601_LINE_PAYLOAD] == p639[0]);
+        }
+    }
+    {
+        // 行号乱序 (0,2,1,...): 整帧判坏
+        std::vector<std::vector<uint8_t>> got;
+        Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+            got.emplace_back(d, d + n);
+        });
+        auto p0 = line_packet(5, 0, false, payload_for(0));
+        auto p2 = line_packet(5, 2, false, payload_for(2));
+        auto p1 = line_packet(5, 1, false, payload_for(1));
+        a.feed(p0.data(), p0.size());
+        a.feed(p2.data(), p2.size());
+        a.feed(p1.data(), p1.size());
+        for (int line = 3; line < FT601_CROP_H; ++line) {
+            auto p = line_packet(5, (uint16_t)line, false, payload_for((uint16_t)line));
+            a.feed(p.data(), p.size());
+        }
+        CHECK(got.empty());
+        CHECK(a.frames() == 0 && a.dropped() >= 1 && a.gaps() >= 1);
+    }
+}
+
 static void test_incomplete() {
     std::printf("[4] 不完整帧拒绝\n");
     {
@@ -185,6 +247,7 @@ int main() {
     test_convert();
     test_assembler();
     test_incomplete();
+    test_no_stitching();
     if (g_fail) {
         std::printf("❌ ft601_test: %d 处断言失败\n", g_fail);
         return 1;
