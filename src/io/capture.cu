@@ -20,6 +20,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <cuda_fp16.h>
@@ -29,6 +30,30 @@
 #include "core/state.h"
 #include "core/trt.h"
 #include "io/calib_run.h"
+#include "io/capture_source.h"
+#include "io/ft601_capture.h"
+#include "io/ft601_protocol.h"
+
+namespace {
+
+// UVC 路径: 保留原来的 GStreamer 管道语义 (最新帧槽 + 断开重建由 ai_thread 驱动)
+class GstFrameSource final : public FrameSource {
+public:
+    explicit GstFrameSource(std::string pipe) : pipe_(std::move(pipe)) {}
+    bool open(std::string& err) override {
+        if (cap_.isOpened()) cap_.release();
+        if (!cap_.open(pipe_, cv::CAP_GSTREAMER)) { err = "GStreamer 管道打开失败"; return false; }
+        return true;
+    }
+    bool read(cv::Mat& frame) override { return cap_.read(frame); }
+    void close() override { if (cap_.isOpened()) cap_.release(); }
+    bool is_open() const override { return cap_.isOpened(); }
+private:
+    cv::VideoCapture cap_;
+    std::string pipe_;
+};
+
+} // namespace
 
 // conf / y_off / fov 每帧从热参数原子取快照 (帧内一致), 未收热参时值与 CLI 一致
 void ai_thread(std::string model_path, int target_cls,
@@ -37,7 +62,11 @@ void ai_thread(std::string model_path, int target_cls,
                CalMode cal_mode,
                std::string out_dir, int fire_ms, double auto_s,
                int cooldown_ms, int jpeg_quality) {
-    const int cam_w=1920, cam_h=1080;
+    const bool ft601_src = ft601_is_source(cam_dev);
+    // 两条通路的分辨率不同: UVC 是 1080p 再中心裁 640; FT601 的 FPGA 已裁成
+    //   640×640, 帧就是模型域, 不再有第二次裁剪。
+    const int cam_w = ft601_src ? FT601_CROP_W : 1920;
+    const int cam_h = ft601_src ? FT601_CROP_H : 1080;
     const float nms_iou_thr=0.45f;
     const bool collecting_enabled = !out_dir.empty();
 
@@ -95,22 +124,33 @@ void ai_thread(std::string model_path, int target_cls,
     ctx->setTensorAddress(in_name.c_str(),d_in);
     ctx->setTensorAddress(out_name.c_str(),d_out);
 
-    int crop_x=(cam_w-cap_w)/2, crop_y=(cam_h-cap_h)/2;
-    std::string base="v4l2src device="+cam_dev+" ! video/x-raw,format=NV12,width="
-        +std::to_string(cam_w)+",height="+std::to_string(cam_h)+",framerate="
-        +std::to_string(cam_fps)+"/1 ! ";
-    std::string full_pipe=base+"nvvidconv ! video/x-raw,format=BGRx ! videoconvert "
-        "! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false";
-    std::string crop_pipe=base+"nvvidconv left="+std::to_string(crop_x)
-        +" right="+std::to_string(crop_x+cap_w)+" top="+std::to_string(crop_y)
-        +" bottom="+std::to_string(crop_y+cap_h)+" ! video/x-raw,width="+std::to_string(cap_w)
-        +",height="+std::to_string(cap_h)+",format=BGRx ! videoconvert "
-        "! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false";
+    int crop_x=ft601_src?0:(cam_w-cap_w)/2;
+    int crop_y=ft601_src?0:(cam_h-cap_h)/2;
+    std::string pipe_str;
+    if (!ft601_src) {
+        std::string base="v4l2src device="+cam_dev+" ! video/x-raw,format=NV12,width="
+            +std::to_string(cam_w)+",height="+std::to_string(cam_h)+",framerate="
+            +std::to_string(cam_fps)+"/1 ! ";
+        std::string full_pipe=base+"nvvidconv ! video/x-raw,format=BGRx ! videoconvert "
+            "! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false";
+        std::string crop_pipe=base+"nvvidconv left="+std::to_string(crop_x)
+            +" right="+std::to_string(crop_x+cap_w)+" top="+std::to_string(crop_y)
+            +" bottom="+std::to_string(crop_y+cap_h)+" ! video/x-raw,width="+std::to_string(cap_w)
+            +",height="+std::to_string(cap_h)+",format=BGRx ! videoconvert "
+            "! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false";
+        pipe_str = preview ? full_pipe : crop_pipe;
+    }
 
-    cv::VideoCapture cap;
-    const std::string pipe_str = preview ? full_pipe : crop_pipe;
-    cap.open(pipe_str, cv::CAP_GSTREAMER);
-    if (!cap.isOpened()) { std::cerr<<"无法打开摄像头\n"; global_running=false; return; }
+    // 两条通路互斥: FT601 只在 -d ft601 时构造; UVC 分支不加载 libftd3xx,
+    //   也不执行任何 FTDI/USB 初始化。
+    std::unique_ptr<FrameSource> src;
+    if (ft601_src) src=std::make_unique<Ft601Capture>();
+    else            src=std::make_unique<GstFrameSource>(pipe_str);
+    std::string src_err;
+    if (!src->open(src_err)) {
+        std::cerr<<"无法打开采集源: "<<src_err<<" ("<<cam_dev<<")\n";
+        global_running=false; return;
+    }
     if (preview) cv::namedWindow("Aimbot",cv::WINDOW_AUTOSIZE);
     std::cout<<"✅ AI 线程已启动 ("<<cam_fps<<" fps, "<<cam_dev<<")\n";
 
@@ -141,26 +181,26 @@ void ai_thread(std::string model_path, int target_cls,
     long fps_cnt=0; auto fps_t0=std::chrono::steady_clock::now();
 
     while (global_running) {
-        if (!cap.read(frame)) {
+        if (!src->read(frame)) {
+            if (!global_running) break;
             // 读失败分两档。零星失败 (偶发 EIO/一帧超时) 等 30 拍 (150ms) 自愈即过;
-            //   连续失败 = 流停了 (拔卡/换模/驱动丢流): 采集卡是外部条件, 不是本进程的
+            //   连续失败 = 流停了 (拔卡/换模/驱动丢流): 采集源是外部条件, 不是本进程的
             //   配置错误 —— 只有活着的进程才能在画面回来的那一刻接着干, 故整段重建
-            //   管道并按 1s 节拍重试 (与手柄读取线程的掉线自愈同一纪律), 绝不因此带停
+            //   并按 1s 节拍重试 (与手柄读取线程的掉线自愈同一纪律), 绝不因此带停
             //   整个固件。重建期目标状态自然过期, 恢复后首帧检测经既有 TRACK_JUMP_GATE
             //   重锁; 标定轮若在重建期, 以"不可测"失败收场, 由它自己的状态机裁决。
             if (++read_fails <= 30) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
-            if (cap.isOpened()) cap.release();
-            std::cerr<<"⚠ AI: 采集流中断, 重建管道 (每秒一试, Ctrl+C 可停)\n";
+            src->close();
+            std::cerr<<"⚠ AI: 采集流中断, 重建 (每秒一试, Ctrl+C 可停)\n";
             for (int tries=0; global_running; ++tries) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
-                cap.open(pipe_str, cv::CAP_GSTREAMER);
-                if (cap.isOpened()) break;
+                if (src->open(src_err)) break;
                 if (tries % 10 == 9)
-                    std::cerr<<"⚠ AI: 采集流仍不可用 ("<<tries+1<<"s): 采集卡在位/模式是否"
-                                "匹配 ("<<cam_dev<<")?\n";
+                    std::cerr<<"⚠ AI: 采集流仍不可用 ("<<tries+1<<"s): "<<src_err
+                             <<" ("<<cam_dev<<")\n";
             }
             if (!global_running) break;
             read_fails=0;
@@ -168,6 +208,10 @@ void ai_thread(std::string model_path, int target_cls,
             continue;
         }
         read_fails=0;
+        // FT601 的 FPGA 输出固定 640×640; 只有模型输入大于它时才需要上采样
+        //   (正常 640 模型不走这一支)。
+        if (ft601_src && (frame.cols != cap_w || frame.rows != cap_h))
+            cv::resize(frame, frame, cv::Size(cap_w, cap_h), 0, 0, cv::INTER_LINEAR);
         const float conf_thr=g_conf_thr.load(), y_off_pct=g_y_off_pct.load(),
                     fov_r=g_fov_radius.load(), max_v=g_max_v.load();
 
@@ -345,7 +389,7 @@ void ai_thread(std::string model_path, int target_cls,
         if (preview) {
             for (auto& d:filtered) {
                 cv::Rect box((int)(d.cx-d.w*.5f+crop_x),(int)(d.cy-d.h*.5f+crop_y),(int)d.w,(int)d.h);
-                box&=cv::Rect(0,0,cam_w,cam_h);
+                box&=cv::Rect(0,0,frame.cols,frame.rows);
                 cv::rectangle(frame,box,cv::Scalar(0,255,0),2);
                 float ty=d.cy+d.h*(0.5f-y_off_pct/100.0f)+crop_y;
                 cv::drawMarker(frame,cv::Point((int)(d.cx+crop_x),(int)ty),
@@ -365,7 +409,7 @@ void ai_thread(std::string model_path, int target_cls,
         }
     }
 
-    cap.release();
+    src->close();
     if (preview) cv::destroyAllWindows();
     CHECK_CUDA(cudaStreamDestroy(stream));
     CHECK_CUDA(cudaFreeHost(h_out));

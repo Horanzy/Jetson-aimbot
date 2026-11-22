@@ -61,7 +61,9 @@ PAD_DUMP="${PAD_DUMP:-n}"           # pad/p5g: y = 每 ≥50ms 打一行合并�
 CLASS_ID="${CLASS_ID:-0}"           # 目标类别 (依模型标签: 0=头 1=身)
 CONF_THRESH="${CONF_THRESH:-0.5}"   # 置信度阈值
 Y_OFFSET="${Y_OFFSET:-65}"          # 瞄准高度 (0=脚 50=中心 65=胸颈 100=头)
-CAM_DEV="${CAM_DEV:-Hagibis}"       # 采集卡: Hagibis / Asus (或 /dev/videoN)
+CAPTURE_SOURCE="${CAPTURE_SOURCE:-uvc}"  # 采集通路: uvc = 普通 USB 采集卡; ft601 = 自制 HDMI 采集卡
+                                    #   (ft601 的 FPGA 已裁成 640×640 packed YUV42210, 走 USB3)
+CAM_DEV="${CAM_DEV:-Hagibis}"       # 仅 uvc: Hagibis / Asus (或 /dev/videoN); ft601 时忽略
 CAM_FPS="${CAM_FPS:-120}"           # 采集帧率: 120 / 60
 MAX_SPEED="${MAX_SPEED:-2000}"      # 准星速度上限 px/s (= 屏幕速度上限 px/ms × 1000)
                                     # 取值依据: 屏幕速度 = 960·v_world/d_min (f≈960px@1080p/90°hFOV),
@@ -151,6 +153,14 @@ sudo bash "$ROOT/scripts/setup_mouse.sh" || {
 
 SCRIPT_PATH="$(realpath "$0")"
 
+# 两条采集通路互斥: uvc 交给固件的 V4L2/GStreamer; ft601 只给 -d ft601,
+#   固件在那条分支才会加载 libftd3xx。
+if [ "${CAPTURE_SOURCE:-uvc}" = "ft601" ]; then
+  CAM_DEV_V=ft601
+else
+  CAM_DEV_V="${CAM_DEV:-Hagibis}"
+fi
+
 # 模式参数 + 本模式那一组 5 个值: case 选块 —— 切模式 = 整套自动换。分支里取的是本模式
 #   的 VAR, 消费点再兜一次底 (两处缺一不可: 缺行时中间变量为空, 靠消费点的默认值起身)。
 MODE_ARGS=()
@@ -204,7 +214,7 @@ sudo "$APP" \
   -c "${CLASS_ID:-0}" \
   -t "${CONF_THRESH:-0.5}" \
   -y "${Y_OFFSET:-65}" \
-  -d "${CAM_DEV:-Hagibis}" \
+  -d "${CAM_DEV_V}" \
   -f "${CAM_FPS:-120}" \
   -x "${MAX_SPEED:-2000}" \
   -l "${L_V:-60.0}" \

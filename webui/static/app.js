@@ -163,10 +163,13 @@ const PARAM_DEFS = [
   ...modeSlotRows(),
   { group: "瞄准", key: "class_id", label: "目标类别 ID", type: "num", min: -1, max: 255, step: 1, hot: false,
     info: "锁定哪个检测类别 (依模型标签, 如 0=头, 1=身)。-1 = 不筛类别 (固件不钳制 -c, 负数即不筛): 面板照原样传给固件, 于是面板启动与直接跑脚本是同一件事。❄ 冷参数, 下次启动生效。" },
+  { group: "瞄准", key: "capture_source", label: "采集通路", type: "select", options: ["uvc", "ft601"],
+    labels: { uvc: "普通 UVC 采集卡", ft601: "自制 FT601 采集卡 (640×640)" }, hot: false,
+    info: "两条互斥的采集通路。UVC = 普通 USB 采集卡 (V4L2 → GStreamer → nvvidconv); FT601 = 本仓库配套的自制 HDMI 采集卡 (FPGA 已裁成 640×640 packed YUV42210, 2K120)。选 UVC 时 FT601 的库与取帧线程完全不加载、不初始化; 选 FT601 时不需要 V4L2 设备, 只需 USB3 上出现 0403:601f。❄ 冷参数, 下次启动生效。" },
   { group: "瞄准", key: "cam_fps", label: "采集帧率", type: "select", options: [120, 60], hot: false,
     info: "采集卡帧率。控制律增益按实测帧周期归一, 手感不随帧率变化; 60fps 省带宽但延迟滤波更钝。❄ 冷参数, 下次启动生效。" },
-  { group: "瞄准", key: "cam_dev", label: "采集卡", type: "camera", hot: false,
-    info: "采集卡设备。Hagibis/Asus 是按 /dev/v4l/by-id 名字做唯一子串匹配的别名 (与固件同一规则); /dev/videoN 是具体节点。插拔设备后到设置页重新扫描。❄ 冷参数, 下次启动生效。" },
+  { group: "瞄准", key: "cam_dev", label: "UVC 采集卡", type: "camera", hot: false, showIfEq: ["capture_source", "uvc"],
+    info: "仅 UVC 通路使用。Hagibis/Asus 是按 /dev/v4l/by-id 名字做唯一子串匹配的别名 (与固件同一规则); /dev/videoN 是具体节点。插拔设备后到设置页重新扫描。❄ 冷参数, 下次启动生效。" },
   { group: "瞄准", key: "preview", label: "预览窗口", type: "bool", hot: false,
     info: "在 Jetson 接屏幕/桌面会话时显示检测画面 (框选 + 瞄准点)。没有接屏时开启会导致启动报错 —— 日志会如实显示, 改回关闭再启动即可。❄ 冷参数, 下次启动生效。" },
   { group: "训练数据采集", key: "capture_enabled", label: "开启采集", type: "bool", hot: false, captureSwitch: true,
@@ -583,6 +586,8 @@ function paramRow(d) {
   if (d.showIf && !S.params[d.showIf]) return "";
   // 模式相关的行只在当前输出模式下有意义 (hid 用 -D; pad/p5g 用 -P/-T/--pad-dump)
   if (d.showIfMode && !d.showIfMode.includes(S.params.output_mode)) return "";
+  // 按值显示: 只在另一个参数取指定值时出现 (如 UVC 的采集卡下拉)
+  if (d.showIfEq && String(S.params[d.showIfEq[0]]) !== d.showIfEq[1]) return "";
   const v = S.params[d.key];
   // 运行中的固件不支持热参数 → 🔥 置灰并提示需重编译 (不盲发, 下次启动生效)
   const hotDead = d.hot && S.state.instance.state === "running" &&

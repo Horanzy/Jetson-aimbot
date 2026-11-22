@@ -81,6 +81,7 @@
 #include "io/calib_run.h"
 #include "io/capture.h"
 #include "io/hid_mouse.h"
+#include "io/ft601_protocol.h"
 #include "io/hotctl.h"
 #include "io/pad_input.h"
 #include "io/pad_output.h"
@@ -181,7 +182,7 @@ int main(int argc, char* argv[]) {
             std::cout<<"用法: "<<argv[0]<<" [自瞄选项] [采集选项]\n"
                 "\n自瞄选项:\n"
                 "  -m <路径>  模型       -c <ID>   类别 (-1=不筛)  -t <阈值> 置信度\n"
-                "  -y <偏移>  部位       -d <采集卡> 名字或 /dev/videoN\n"
+                "  -y <偏移>  部位       -d <采集卡> 名字 / /dev/videoN / ft601\n"
                 "  -f <帧率>  120/60     -x <速度> 最大px/s\n"
                 "  -l <L>     初始延迟\n"
                 "  -S <脚本>  回写路径 (标定只写本输出模式的延迟 VAR:\n"
@@ -347,11 +348,23 @@ int main(int argc, char* argv[]) {
     if (do_collect) { ensure_dir(a_o); ensure_dir(a_o+"/fire");
                       ensure_dir(a_o+"/det"); ensure_dir(a_o+"/auto"); }
 
-    std::string cam_dev=resolve_cam_device(a_d.empty()?"/dev/video0":a_d);
-    if (cam_dev.empty()) return 1;
-    if (access(cam_dev.c_str(),F_OK)!=0) {
-        std::cerr<<"❌ 采集卡设备不存在: "<<cam_dev<<"\n"; return 1; }
-    std::cout<<"✅ 采集卡: "<<cam_dev<<"\n";
+    // 两条采集通路: -d ft601 走 FT601 自制卡; 其它值/空值走 UVC。
+    //   选择是排他的 —— 选 UVC 时 FT601 的代码与库都不会被初始化。
+    std::string cam_dev;
+    if (ft601_is_source(a_d)) {
+        if (!ft601_present()) {
+            std::cerr<<"❌ FT601 采集卡未发现 (VID:PID 0403:601f) — 检查 USB3 连接与供电\n";
+            return 1;
+        }
+        cam_dev="ft601";
+        std::cout<<"✅ 采集卡: ft601 (自制 HDMI 采集卡, 640×640 packed YUV42210)\n";
+    } else {
+        cam_dev=resolve_cam_device(a_d.empty()?"/dev/video0":a_d);
+        if (cam_dev.empty()) return 1;
+        if (access(cam_dev.c_str(),F_OK)!=0) {
+            std::cerr<<"❌ 采集卡设备不存在: "<<cam_dev<<"\n"; return 1; }
+        std::cout<<"✅ 采集卡: "<<cam_dev<<"\n";
+    }
 
     MouseState state;
     UsbRawSession usb;

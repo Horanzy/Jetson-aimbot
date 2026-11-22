@@ -1,0 +1,194 @@
+// ============================================================================
+//  ft601_test — build/ft601_test 单测 (compile.sh 构建并执行):
+//    [1] -d 值识别 ("ft601" 大小写不敏感; UVC 路径不命中)
+//    [2] packed YUV42210 → BGR 的 BT.709 limited 定点转换 (黑/白/中灰/红)
+//    [3] 行包组装: 任意分包边界、状态包/垃圾前缀重同步、640 行齐全才成帧
+//    [4] 不完整帧: 缺行、OVERRUN、重复行都被拒绝 (dropped 计数)
+//  纯数据, 不打开 USB 设备。
+// ============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include <opencv2/core.hpp>
+
+#include "io/ft601_protocol.h"
+
+static int g_fail = 0;
+#define CHECK(cond) do { if (!(cond)) { \
+    std::printf("  ✗ 第 %d 行: %s\n", __LINE__, #cond); ++g_fail; } } while (0)
+
+static void put32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void pack_yuv(uint16_t cb, uint16_t y0, uint16_t y1, uint16_t cr, uint8_t out[5]) {
+    const uint64_t v = (uint64_t)(cb & 0x3FF) | ((uint64_t)(y0 & 0x3FF) << 10) |
+                       ((uint64_t)(y1 & 0x3FF) << 20) | ((uint64_t)(cr & 0x3FF) << 30);
+    for (int i = 0; i < 5; ++i) out[i] = (uint8_t)(v >> (8 * i));
+}
+
+static std::vector<uint8_t> line_packet(uint32_t frame, uint16_t line, bool overrun,
+                                        const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> p(16 + FT601_LINE_PAYLOAD, 0);
+    put32(p.data(), frame);
+    put32(p.data() + 4, (uint32_t)line);
+    uint8_t flags = (line == FT601_CROP_H - 1 ? 0x01 : 0x00) | (overrun ? 0x02 : 0x00);
+    p[8] = (uint8_t)(flags | (5u << 2));        // typ=0, fmt=5
+    p[9] = 0xC2; p[10] = 0x51; p[11] = 0xA5;
+    std::memcpy(p.data() + 16, payload.data(), FT601_LINE_PAYLOAD);
+    return p;
+}
+
+static std::vector<uint8_t> payload_for(uint16_t line) {
+    std::vector<uint8_t> p(FT601_LINE_PAYLOAD);
+    for (int i = 0; i < FT601_LINE_PAYLOAD; ++i)
+        p[(size_t)i] = (uint8_t)((line * 7 + i) & 0xFF);
+    return p;
+}
+
+static std::vector<uint8_t> full_frame(uint32_t frame, bool overrun_line = false,
+                                       int skip_line = -1, int dup_line = -1) {
+    std::vector<uint8_t> out;
+    out.reserve((size_t)FT601_LINE_BYTES * FT601_CROP_H);
+    for (int line = 0; line < FT601_CROP_H; ++line) {
+        if (line == skip_line) continue;
+        const bool ov = overrun_line && line == 17;
+        auto p = line_packet(frame, (uint16_t)line, ov, payload_for((uint16_t)line));
+        out.insert(out.end(), p.begin(), p.end());
+        if (line == dup_line) out.insert(out.end(), p.begin(), p.end());
+    }
+    return out;
+}
+
+static void feed_chunked(Ft601LineAssembler& a, const std::vector<uint8_t>& data,
+                         size_t chunk) {
+    for (size_t off = 0; off < data.size(); off += chunk) {
+        const size_t n = std::min(chunk, data.size() - off);
+        a.feed(data.data() + off, n);
+    }
+}
+
+static void test_source_name() {
+    std::printf("[1] -d 值识别\n");
+    CHECK(ft601_is_source("ft601"));
+    CHECK(ft601_is_source("FT601"));
+    CHECK(!ft601_is_source(""));
+    CHECK(!ft601_is_source("/dev/video0"));
+    CHECK(!ft601_is_source("Hagibis"));
+}
+
+static void test_convert() {
+    std::printf("[2] packed YUV42210 → BGR (BT.709 limited)\n");
+    uint8_t raw[5];
+    cv::Mat bgr;
+
+    pack_yuv(512, 64, 64, 512, raw);
+    ft601_yuv42210_to_bgr(raw, 2, 1, bgr);
+    CHECK(bgr.cols == 2 && bgr.rows == 1);
+    CHECK(bgr.at<cv::Vec3b>(0, 0) == cv::Vec3b(0, 0, 0));
+    CHECK(bgr.at<cv::Vec3b>(0, 1) == cv::Vec3b(0, 0, 0));
+
+    pack_yuv(512, 940, 940, 512, raw);
+    ft601_yuv42210_to_bgr(raw, 2, 1, bgr);
+    CHECK(bgr.at<cv::Vec3b>(0, 0) == cv::Vec3b(255, 255, 255));
+
+    pack_yuv(512, 512, 512, 512, raw);
+    ft601_yuv42210_to_bgr(raw, 2, 1, bgr);
+    const int mid = bgr.at<cv::Vec3b>(0, 0)[0];
+    CHECK(mid >= 129 && mid <= 131);            // (512-64)*255/876 = 130.4
+
+    pack_yuv(512, 512, 512, 800, raw);
+    ft601_yuv42210_to_bgr(raw, 2, 1, bgr);
+    const cv::Vec3b red = bgr.at<cv::Vec3b>(0, 0);
+    CHECK(red[2] > 240);                        // R
+    CHECK(red[1] < 120);                        // G
+    CHECK(red[0] > 100 && red[0] < 170);        // B
+}
+
+static void test_assembler() {
+    std::printf("[3] 行包组装 / 分包 / 重同步\n");
+    std::vector<std::vector<uint8_t>> got;
+    Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+        got.emplace_back(d, d + n);
+    });
+
+    const auto frame = full_frame(7);
+    feed_chunked(a, frame, 777);
+    CHECK(got.size() == 1);
+    CHECK(a.frames() == 1 && a.dropped() == 0);
+    if (got.size() == 1) {
+        CHECK(got[0].size() == (size_t)FT601_FRAME_BYTES);
+        for (int line : {0, 1, 319, 639}) {
+            const auto p = payload_for((uint16_t)line);
+            CHECK(got[0][(size_t)line * FT601_LINE_PAYLOAD] == p[0]);
+            CHECK(got[0][(size_t)line * FT601_LINE_PAYLOAD + FT601_LINE_PAYLOAD - 1] ==
+                  p[FT601_LINE_PAYLOAD - 1]);
+        }
+    }
+
+    std::vector<std::vector<uint8_t>> got2;
+    Ft601LineAssembler b([&](const uint8_t* d, size_t n) {
+        got2.emplace_back(d, d + n);
+    });
+    // STATUS 包 + 3 字节垃圾 + 完整帧: 解析器应在任意字节边界重同步
+    std::vector<uint8_t> stream(16, 0);
+    put32(stream.data() + 4, 0xFFFF);
+    stream[8] = (uint8_t)(0x01 | (1u << 5));     // typ=1, EOLF
+    stream[9] = 0xC2; stream[10] = 0x51; stream[11] = 0xA5;
+    stream.insert(stream.end(), {0x00, 0x7F, 0x33});
+    const auto f2 = full_frame(9);
+    stream.insert(stream.end(), f2.begin(), f2.end());
+    feed_chunked(b, stream, 333);
+    CHECK(got2.size() == 1);
+    CHECK(b.frames() == 1);
+    CHECK(b.resyncs() > 0);
+}
+
+static void test_incomplete() {
+    std::printf("[4] 不完整帧拒绝\n");
+    {
+        std::vector<std::vector<uint8_t>> got;
+        Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+            got.emplace_back(d, d + n);
+        });
+        feed_chunked(a, full_frame(1, false, 123), 1616);
+        CHECK(got.empty());
+        CHECK(a.frames() == 0 && a.dropped() >= 1 && a.gaps() >= 1);
+    }
+    {
+        std::vector<std::vector<uint8_t>> got;
+        Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+            got.emplace_back(d, d + n);
+        });
+        feed_chunked(a, full_frame(2, true), 1616);
+        CHECK(got.empty());
+        CHECK(a.frames() == 0 && a.dropped() >= 1 && a.overruns() >= 1);
+    }
+    {
+        std::vector<std::vector<uint8_t>> got;
+        Ft601LineAssembler a([&](const uint8_t* d, size_t n) {
+            got.emplace_back(d, d + n);
+        });
+        feed_chunked(a, full_frame(3, false, -1, 200), 1616);
+        CHECK(got.empty());
+        CHECK(a.frames() == 0 && a.dropped() >= 1);
+    }
+}
+
+int main() {
+    test_source_name();
+    test_convert();
+    test_assembler();
+    test_incomplete();
+    if (g_fail) {
+        std::printf("❌ ft601_test: %d 处断言失败\n", g_fail);
+        return 1;
+    }
+    std::printf("✅ ft601_test 全部通过\n");
+    return 0;
+}

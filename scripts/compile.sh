@@ -14,8 +14,8 @@ mkdir -p "$BUILD" "$BIN"
 
 NVCC=/usr/local/cuda/bin/nvcc
 NVCC_FLAGS="-O3 -DNDEBUG -std=c++17 --use_fast_math"
-INCLUDES="-I$SRC -I/usr/include/opencv4 -I/usr/local/cuda/include"
-LIBS="-L/usr/local/cuda/lib64 -L/usr/lib/aarch64-linux-gnu"
+INCLUDES="-I$SRC -I/usr/include/opencv4 -I/usr/local/cuda/include -I/usr/local/include"
+LIBS="-L/usr/local/cuda/lib64 -L/usr/lib/aarch64-linux-gnu -ldl"
 OCV="-lopencv_core -lopencv_videoio -lopencv_highgui -lopencv_imgproc -lopencv_video"
 TRT="-lnvinfer -lnvinfer_plugin -lcudart -Xcompiler -pthread"
 
@@ -23,7 +23,7 @@ TRT="-lnvinfer -lnvinfer_plugin -lcudart -Xcompiler -pthread"
 MODULES="main \
          core/control core/estimator core/calib core/trt core/state core/proc_util \
          io/capture io/hid_mouse io/usbraw io/hotctl io/calib_run io/pad_input io/pad_output \
-         io/pad_xinput io/pad_p5g"
+         io/pad_xinput io/pad_p5g io/ft601_protocol io/ft601_capture"
 
 OBJS=""
 for m in $MODULES; do
@@ -68,5 +68,14 @@ $NVCC -c "$SRC/core/calib_test.cu" $NVCC_FLAGS $INCLUDES -o "$BUILD/calib_test.o
 $NVCC "$BUILD/calib_test.o" $CONTROL_TEST_OBJS $LIBS $OCV -lopencv_imgcodecs $TRT \
     -o "$BUILD/calib_test"
 "$BUILD/calib_test"
+
+# FT601 采集卡协议单测 (线包解析/任意分包/重同步/完整帧判定 + packed YUV42210
+#   → BGR 的 BT.709 limited 定点转换): 纯数据, 不打开 USB 设备; 同一链接方式,
+#   断言失败即终止整个编译。
+# shellcheck disable=SC2086
+$NVCC -c "$SRC/io/ft601_test.cu" $NVCC_FLAGS $INCLUDES -o "$BUILD/ft601_test.o"
+# shellcheck disable=SC2086
+$NVCC "$BUILD/ft601_test.o" $CONTROL_TEST_OBJS $LIBS $OCV -lopencv_imgcodecs $TRT     -o "$BUILD/ft601_test"
+"$BUILD/ft601_test"
 
 echo "✅ 编译完成 → $BIN"

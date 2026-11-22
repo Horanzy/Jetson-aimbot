@@ -7,13 +7,21 @@ Three output modes (`-M`, mutually exclusive): **hid** — the mouse path above;
 ## Pipeline
 
 ```
-Capture card (UVC 1080p NV12) → GStreamer nvvidconv → CUDA preprocess → TensorRT YOLO
+Capture source (one of):
+  UVC card 1080p NV12        → GStreamer nvvidconv ─┐
+  FT601 custom 640×640 YUV42210 (packed, 10-bit)  ─┴→ BGR → CUDA preprocess → TensorRT YOLO
 → alpha-beta tracking → control law (pole-placement PI + type-2 velocity feedforward)
 → merged with the real mouse (hid) / with the physical gamepad's right stick (pad, p5g)
 → USB raw_gadget userspace device: generic HID mouse, wired Xbox 360 pad, or P5 General pad
   (p5g additionally signs every report through the real dongle on a host port)
 → control tick 1 kHz → game
 ```
+
+The two capture sources are **mutually exclusive** and selected by `-d` / `CAPTURE_SOURCE`:
+`uvc` (the default) keeps the GStreamer path; `ft601` reads the custom card's line packets
+directly over USB3 (VID:PID `0403:601f`, `libftd3xx` `dlopen`'d only on that branch) and feeds
+the FPGA's already-centred 640×640 BT.709-limited YUV42210 frames as BGR. Selecting UVC never
+loads or initializes the FT601 code, and selecting FT601 needs no `/dev/video*` node.
 
 ## No hand-tuned gains, one hand-set speed scale
 
@@ -54,6 +62,8 @@ launches; the WebUI reads the guard's effective value, not its literal text.
 | Script VAR | CLI | Meaning |
 |---|---|---|
 | `OUTPUT_MODE` | `-M` | `hid` / `pad` / `p5g` — mutually exclusive, each owns the UDC |
+| `CAPTURE_SOURCE` | `-d` | `uvc` (default) or `ft601` — mutually exclusive capture paths; `ft601` passes `-d ft601` and ignores `CAM_DEV` |
+| `CAM_DEV` | `-d` | UVC path only: card name (`Hagibis`/`Asus`) or `/dev/videoN` |
 | `CLASS_ID` | `-c` | target class (`-1` = do not filter by class — the firmware does not clamp `-c`, so the panel passes it through as-is) |
 | `MOUSE_KEYWORD` | `-D` | hid: mouse `by-id` match substring (empty = lexicographically first `*-event-mouse`) |
 | `PAD_KEYWORD` | `-P` | pad/p5g: gamepad match substring (empty = any `*-event-joystick`; the dongle's own node is excluded) |

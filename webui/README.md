@@ -118,12 +118,17 @@ WebUI 要 1:1 复刻该环境，只有两条路：
   - 模型 = `<根>/engine/**/*.engine`；转换源 = `<根>/onnx/**/*.onnx`；
   - 采集卡 = `/dev/v4l/by-id/*-video-index0`，`Hagibis`/`Asus` 别名按固件
     `resolve_cam_device` 同规则（小写子串、唯一命中）测试后才进下拉；
+  - **采集通路** = 参数页的 `CAPTURE_SOURCE`（`uvc` / `ft601`）：`uvc` 走普通
+    V4L2/GStreamer，摄像头下拉只在这条通路显示；`ft601` 走自制 HDMI 采集卡，
+    启动命令直接给 `-d ft601`，不读 `/dev/video*`，也不初始化 FTDI/USB 代码。
+    面板同时探测 `0403:601f` 是否在位，只影响提示，不改变选择；
   - 采集输出目录默认建议 `dataset/<游戏名>/`。
 - **模型/采集卡/输出目录都是下拉**（发现结果里选），设备匹配子串与数值项是输入框；
   部署根本身也是输入框。
 - 参数面按组落在脚本 VAR 上（每组一个 VAR，`app/discover.py` 的 `SCRIPT_VARS` 是唯一映射表）：
-  - **输出模式与设备** = `OUTPUT_MODE` / `MOUSE_KEYWORD` / `PAD_KEYWORD` / `PAD_TRIG_THR` / `PAD_DUMP`
-    （见上一节；`-D`/`-P`/`-T`/`--pad-dump` 的来源）；
+  - **输出模式与设备** = `OUTPUT_MODE` / `CAPTURE_SOURCE` / `CAM_DEV` / `MOUSE_KEYWORD` /
+    `PAD_KEYWORD` / `PAD_TRIG_THR` / `PAD_DUMP`（见上一节；`-d`/`-D`/`-P`/`-T`/`--pad-dump`
+    的来源）；
   - **延迟与拉枪倍率 — hid / pad / p5g**（三组，每组 5 个值，只有当前输出模式那一组可见）：
     `HID_L_EST` / `PAD_L_EST` / `P5G_L_EST`（环路延迟 ms，标定回写目标，也可手填；固件带宽
     `wn` 由它导出，所以它是唯一进运行态的标定量）与 `<模式>_SPDX` / `_SPDY` / `_ADS_SPDX` /

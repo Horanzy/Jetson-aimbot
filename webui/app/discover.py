@@ -40,6 +40,9 @@ PARAM_DEFS = {
     "class_id":        dict(kind="int",   lo=-1, hi=255, default=0),
     "conf":            dict(kind="float", lo=0.0, hi=1.0, default=0.5),
     "y_offset":        dict(kind="float", lo=0.0, hi=100.0, default=65.0),
+    # 采集通路: uvc = 普通 USB 采集卡 (V4L2/GStreamer); ft601 = 自制 HDMI 采集卡
+    #   (FT601 640×640 packed YUV42210)。两条通路互斥, 未选中的那条不初始化。
+    "capture_source":  dict(kind="enum",  choices=("uvc", "ft601"), default="uvc"),
     "cam_dev":         dict(kind="str",   default="Asus"),
     "cam_fps":         dict(kind="int",   lo=1, hi=240, default=120),
     "max_speed":       dict(kind="float", lo=100.0, hi=20000.0, default=2000.0),
@@ -100,7 +103,8 @@ def mode_spd_keys(mode) -> dict:
 
 SCRIPT_VARS = {
     "CLASS_ID": "class_id", "CONF_THRESH": "conf", "Y_OFFSET": "y_offset",
-    "CAM_DEV": "cam_dev", "CAM_FPS": "cam_fps", "MAX_SPEED": "max_speed",
+    "CAPTURE_SOURCE": "capture_source", "CAM_DEV": "cam_dev",
+    "CAM_FPS": "cam_fps", "MAX_SPEED": "max_speed",
     "OUTPUT_MODE": "output_mode",                        # 冷: 决定整条输出后端
     "MOUSE_KEYWORD": "mouse_keyword",                    # hid: -D
     "PAD_KEYWORD": "pad_keyword",                        # pad/p5g: -P
@@ -565,6 +569,7 @@ def scan(root: Path) -> dict:
     status, err = root_status(root)
     out = {"status": status, "error": err, "scanned_at": time.time(),
            "profiles": [], "engines": [], "onnx": [], "cameras": [],
+           "ft601": False,
            "dataset_dirs": [], "binary": {"exists": False, "hot_capable": False},
            "warnings": []}
     if status != "ok":
@@ -573,14 +578,15 @@ def scan(root: Path) -> dict:
     out["engines"] = list_engines(root)
     out["onnx"] = list_onnx(root)
     out["cameras"] = list_cameras()
+    out["ft601"] = ft601_present()
     out["dataset_dirs"] = list_dataset_dirs(root)
     out["binary"] = binary_info(root)
     if not out["engines"]:
         out["warnings"].append("engine/ 下没有 *.engine —— 先在「模型与运维」页转换, 才能选择模型")
     if not out["profiles"]:
         out["warnings"].append("scripts/game/ 下没有 *.sh —— 没有可启动的游戏 profile")
-    if not out["cameras"]:
-        out["warnings"].append("未发现采集设备 (/dev/v4l/by-id 为空), 启动会被固件拒绝")
+    if not out["cameras"] and not out["ft601"]:
+        out["warnings"].append("未发现采集设备 (无 /dev/v4l/by-id 节点, 也无 FT601 0403:601f), 启动会被固件拒绝")
     if not out["binary"]["exists"]:
         out["warnings"].append("bin/aimbot 不存在 —— 先执行 compile, 否则无法启动")
     elif not out["binary"]["hot_capable"]:

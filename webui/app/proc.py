@@ -86,6 +86,7 @@ def build_argv(root: Path, params: dict, script_path: Path) -> list:
     D = discover.PARAM_DEFS
     dflt = lambda k: D[k]["default"]
     slot = lambda a: params.get("%s_%s" % (mode, a), dflt("%s_%s" % (mode, a)))
+    ft601 = str(params.get("capture_source") or "uvc") == "ft601"
     model = str(params.get("model") or "")
     model_abs = model if os.path.isabs(model) else str(root / model)
     argv = [str(root / "bin" / "aimbot"),
@@ -93,7 +94,7 @@ def build_argv(root: Path, params: dict, script_path: Path) -> list:
             "-c", fmt_num(params.get("class_id", dflt("class_id"))),
             "-t", fmt_num(params.get("conf", dflt("conf"))),
             "-y", fmt_num(params.get("y_offset", dflt("y_offset"))),
-            "-d", str(params.get("cam_dev") or ""),
+            "-d", "ft601" if ft601 else str(params.get("cam_dev") or ""),
             "-f", fmt_num(params.get("cam_fps", dflt("cam_fps"))),
             "-x", fmt_num(params.get("max_speed", dflt("max_speed"))),
             "-S", str(script_path),
