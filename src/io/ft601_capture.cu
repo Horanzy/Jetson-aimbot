@@ -98,6 +98,7 @@ struct Ft601Capture::Impl {
     std::condition_variable cv;
     std::vector<uint8_t> ready;
     std::vector<uint8_t> consume;
+    std::chrono::steady_clock::time_point ready_t{};
     uint64_t seq = 0, consumed = 0;
 
     Ft601LineAssembler asm_{[this](const uint8_t* d, size_t n) { publish(d, n); }};
@@ -110,6 +111,7 @@ struct Ft601Capture::Impl {
         if (n != (size_t)FT601_FRAME_BYTES) return;
         std::lock_guard<std::mutex> lk(mtx);
         ready.assign(d, d + n);
+        ready_t = std::chrono::steady_clock::now();   // 整帧到齐的时刻 = 帧交付
         ++seq;
         cv.notify_one();
     }
@@ -197,6 +199,7 @@ struct Ft601Capture::Impl {
             std::lock_guard<std::mutex> lk(mtx);
             ready.assign(FT601_FRAME_BYTES, 0);
             consume.assign(FT601_FRAME_BYTES, 0);
+            ready_t = std::chrono::steady_clock::time_point{};
             seq = consumed = 0;
         }
         asm_.reset();
@@ -240,7 +243,7 @@ bool Ft601Capture::open(std::string& err) {
     return true;
 }
 
-bool Ft601Capture::read(cv::Mat& frame) {
+bool Ft601Capture::read(cv::Mat& frame, std::chrono::steady_clock::time_point& t_delivery) {
     {
         std::unique_lock<std::mutex> lk(impl_->mtx);
         impl_->cv.wait(lk, [&] {
@@ -250,6 +253,7 @@ bool Ft601Capture::read(cv::Mat& frame) {
         if (impl_->seq == impl_->consumed) return false;
         std::memcpy(impl_->consume.data(), impl_->ready.data(), FT601_FRAME_BYTES);
         impl_->consumed = impl_->seq;
+        t_delivery = impl_->ready_t;
     }
     ft601_yuv42210_to_bgr(impl_->consume.data(), FT601_CROP_W, FT601_CROP_H, frame);
     return true;

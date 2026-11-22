@@ -1,7 +1,8 @@
 // ============================================================================
 //  capture.cu — ai_thread 的实现: 引擎反序列化与张量绑定, GStreamer 管道搭建
 //    (整幅预览 / 居中裁剪两种管道), 逐帧采集 → 预处理 → 推理 → 输出解析 →
-//    NMS → FOV 目标筛选 → estimator_step; 标定采样 (640 居中裁切 → 320 相关域 →
+//    NMS → FOV 目标筛选 → estimator_step (时间锚点 = 采集源交付时刻, 其后的
+//    转换/推理由律的 age 与 gap_scale 承载, 不进标定 L); 标定采样 (640 居中裁切 → 320 相关域 →
 //    3×3 块一维投影相位相关 → 静止簇剔除取中位, 见 core/calib.h) 与
 //    g_calib_request 驱动的拟合/回写, 三源截图入队与预览叠加。
 //    标定期间**整条推理链跳过** (标定既不需要检测也不需要注入, 省下的 GPU/CPU 付
@@ -45,7 +46,11 @@ public:
         if (!cap_.open(pipe_, cv::CAP_GSTREAMER)) { err = "GStreamer 管道打开失败"; return false; }
         return true;
     }
-    bool read(cv::Mat& frame) override { return cap_.read(frame); }
+    bool read(cv::Mat& frame, std::chrono::steady_clock::time_point& t_delivery) override {
+        if (!cap_.read(frame)) return false;
+        t_delivery = std::chrono::steady_clock::now();   // 帧交付时刻 (appsink 返回处)
+        return true;
+    }
     void close() override { if (cap_.isOpened()) cap_.release(); }
     bool is_open() const override { return cap_.isOpened(); }
 private:
@@ -177,11 +182,12 @@ void ai_thread(std::string model_path, int target_cls,
     long n_fire=0, n_det=0, n_auto=0;
 
     cv::Mat frame, cap_img;
+    std::chrono::steady_clock::time_point t_frame;
     int read_fails=0;
     long fps_cnt=0; auto fps_t0=std::chrono::steady_clock::now();
 
     while (global_running) {
-        if (!src->read(frame)) {
+        if (!src->read(frame,t_frame)) {
             if (!global_running) break;
             // 读失败分两档。零星失败 (偶发 EIO/一帧超时) 等 30 拍 (150ms) 自愈即过;
             //   连续失败 = 流停了 (拔卡/换模/驱动丢流): 采集源是外部条件, 不是本进程的
@@ -298,7 +304,7 @@ void ai_thread(std::string model_path, int target_cls,
         auto now=std::chrono::steady_clock::now();
         // 自身运动换算的账本来源与逐轴比例在 estimator_step 内部按输出模式取
         //   (一次快照, 见 core/estimator.cu)
-        float dt=estimator_step(est,now,found,best_dx,best_dy,
+        float dt=estimator_step(est,t_frame,found,best_dx,best_dy,
                                 best_bw,best_bh,l_est,max_v);
 
         if (cal_collecting) {
@@ -316,7 +322,7 @@ void ai_thread(std::string model_path, int target_cls,
                 const CalibSampler::Frame f=sampler.measure(prev_dom,dm);
                 if (f.ok[0]||f.ok[1]) {
                     CalibSample smp;
-                    smp.t=now; smp.dt_ms=dt;
+                    smp.t=t_frame; smp.dt_ms=dt;
                     smp.sx=f.shift[0]; smp.sy=f.shift[1];
                     smp.sx_all=f.shift_all[0]; smp.sy_all=f.shift_all[1];
                     for (int a=0;a<2;++a) { smp.ok[a]=f.ok[a]; smp.resp[a]=f.resp[a];
