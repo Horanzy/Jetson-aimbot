@@ -69,7 +69,6 @@ fi
 
 CHIAKI_ARCHIVES="$(find "$CHIAKI_BUILD" -name '*.a' | sort | tr '\n' ' ')"
 CHIAKI_NVCC_LIBS="-Xlinker --start-group $CHIAKI_ARCHIVES -Xlinker --end-group -lssl -lcrypto -ljson-c -lminiupnpc -levent -lm"
-CHIAKI_CXX_LIBS="-Wl,--start-group $CHIAKI_ARCHIVES -Wl,--end-group -lssl -lcrypto -ljson-c -lminiupnpc -levent -lm"
 
 INCLUDES="-I$SRC -I$CHIAKI_SRC/lib/include -I$CHIAKI_BUILD/lib/include -I/usr/include/opencv4 -I/usr/local/cuda/include -I/usr/local/include"
 LIBS="-L/usr/local/cuda/lib64 -L/usr/lib/aarch64-linux-gnu -ldl $CHIAKI_NVCC_LIBS"
@@ -147,6 +146,6 @@ $NVCC "$BUILD/rp_test.o" $CONTROL_TEST_OBJS $LIBS $OCV -lopencv_imgcodecs $TRT -
 # shellcheck disable=SC2086
 g++ -c "$ROOT/scripts/test/rp_regist.cpp" -O3 -DNDEBUG -std=c++17 -I"$SRC" -I"$CHIAKI_SRC/lib/include" -I"$CHIAKI_BUILD/lib/include" -o "$BUILD/rp_regist.o"
 # shellcheck disable=SC2086
-g++ "$BUILD/rp_regist.o" "$BUILD/io_rp_account.o" $CHIAKI_CXX_LIBS -pthread -o "$BUILD/rp_regist"
+$NVCC "$BUILD/rp_regist.o" "$BUILD/io_rp_account.o" $CHIAKI_NVCC_LIBS -Xcompiler -pthread -o "$BUILD/rp_regist"
 
 echo "✅ 编译完成 → $BIN (含五个单测 + build/rp_regist)"
