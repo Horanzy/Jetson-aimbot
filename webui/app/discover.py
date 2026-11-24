@@ -15,8 +15,8 @@ from pathlib import Path
 
 VAR_RE = re.compile(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
 SCRIPT_STEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-# 输出模式: 三套输出互斥, 各自独占 UDC (顺序也是 UI 里分组的顺序)
-OUTPUT_MODES = ("hid", "pad", "p5g")
+# 输出模式: 四套输出互斥, hid/pad/p5g 各自独占 UDC, rp 经局域网 UDP 不占 UDC (顺序也是 UI 里分组的顺序)
+OUTPUT_MODES = ("hid", "pad", "p5g", "rp")
 # 模板约定: 每个手改量写成 ${VAR:-默认}, 缺行也能起。读脚本时必须解析到**有效值**,
 #   否则 UI 看到的是 ${CLASS_ID:-0} 这样的字面量而不是 0。
 _GUARD_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-?(.*)\}$", re.S)
@@ -53,6 +53,7 @@ PARAM_DEFS = {
     # 手柄触发阈值 (% 满量程, RT/LT 共享; 只门控触发判定, 扳机模拟量仍 1:1 透传)
     "pad_trig_thr":    dict(kind="float", lo=0.0, hi=100.0, default=6.0),
     "pad_dump":        dict(kind="bool",  default=False),
+    "rp_wired_only":   dict(kind="bool",  default=True),
     "aim_key":         dict(kind="enum",  choices=("fire", "ads", "both"), default="both"),
     "aim_enabled":     dict(kind="bool",  default=True),
     # 开火期瞄准框 (竖直死区高度 %) 与追踪超前 (% 检测框尺寸): 两个全局值 (不按输出
@@ -109,7 +110,8 @@ SCRIPT_VARS = {
     "MOUSE_KEYWORD": "mouse_keyword",                    # hid: -D
     "PAD_KEYWORD": "pad_keyword",                        # pad/p5g: -P
     "PAD_TRIG_THR": "pad_trig_thr",                      # pad/p5g: -T (热参 padthr)
-    "PAD_DUMP": "pad_dump",                              # pad/p5g: --pad-dump
+    "PAD_DUMP": "pad_dump",                              # pad/p5g/rp: --pad-dump
+    "RP_WIRED_ONLY": "rp_wired_only",                    # rp: y=仅限有线网卡 / n=允许有线或WiFi
     "AIM_KEY": "aim_key", "AIM_ENABLED": "aim_enabled", "PREVIEW": "preview",
     "SMOOTH": "smooth", "LEAD": "lead",                 # 开火期瞄准框 / 追踪超前 (全局值)
     "CAPTURE": "capture_enabled", "CAP_FIRE": "cap_fire", "CAP_DET": "cap_det",

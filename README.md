@@ -61,7 +61,8 @@ launches; the WebUI reads the guard's effective value, not its literal text.
 
 | Script VAR | CLI | Meaning |
 |---|---|---|
-| `OUTPUT_MODE` | `-M` | `hid` / `pad` / `p5g` — mutually exclusive, each owns the UDC |
+| `OUTPUT_MODE` | `-M` | `hid` / `pad` / `p5g` / `rp` — mutually exclusive (`hid`/`pad`/`p5g` each own the UDC; `rp` uses LAN UDP) |
+| `RP_ACCOUNT` / `RP_IFACE` / `RP_WIRED_ONLY` | `--rp-account` / `--rp-iface` / `--rp-allow-wifi` | rp: `0600` credential file (`run/rp-account`), optional NIC override, wired-only toggle (`y` = `SO_BINDTODEVICE` wired Ethernet only, `n` = allow WiFi) |
 | `CAPTURE_SOURCE` | `-d` | `uvc` (default) or `ft601` — mutually exclusive capture paths; `ft601` passes `-d ft601` and ignores `CAM_DEV` |
 | `CAM_DEV` | `-d` | UVC path only: card name (`Hagibis`/`Asus`) or `/dev/videoN` |
 | `CLASS_ID` | `-c` | target class (`-1` = do not filter by class — the firmware does not clamp `-c`, so the panel passes it through as-is) |
@@ -69,7 +70,7 @@ launches; the WebUI reads the guard's effective value, not its literal text.
 | `PAD_KEYWORD` | `-P` | pad/p5g: gamepad match substring (empty = any `*-event-joystick`; the dongle's own node is excluded) |
 | `PAD_TRIG_THR` | `-T` | pad/p5g: trigger threshold in % of full scale, shared by RT and LT; it gates the aim-trigger decision only — the analog value passes through 1:1 (hot param `padthr`) |
 | `PAD_DUMP` | `--pad-dump` | pad/p5g: log the merged logical state every ≥50 ms (injection debugging) |
-| `HID_L_EST` / `PAD_L_EST` / `P5G_L_EST` | `-l` | the calibrated loop delay, **one slot per output mode** — the only quantity the firmware ever writes back (each is hand-editable too) |
+| `HID_L_EST` / `PAD_L_EST` / `P5G_L_EST` / `RP_L_EST` | `-l` | the calibrated loop delay, **one slot per output mode** — the only quantity the firmware ever writes back (each is hand-editable too) |
 | `HID_SPDX` `HID_SPDY` `HID_ADS_SPDX` `HID_ADS_SPDY` | `--spd` / `--ads-spd` | hid slot: pull-speed ratios, per axis (integer; `100` = baseline, larger = faster, meaningful band `5..2000`) |
 | `PAD_SPDX` `PAD_SPDY` `PAD_ADS_SPDX` `PAD_ADS_SPDY` | `--spd` / `--ads-spd` | pad slot: the same four in the gamepad channel's units |
 | `P5G_SPDX` `P5G_SPDY` `P5G_ADS_SPDX` `P5G_ADS_SPDY` | `--spd` / `--ads-spd` | p5g slot: the same four for the PS5 channel |
