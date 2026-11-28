@@ -13,7 +13,8 @@ BIN="$ROOT/bin"
 mkdir -p "$BUILD" "$BIN"
 
 NVCC=/usr/local/cuda/bin/nvcc
-NVCC_FLAGS="-O3 -DNDEBUG -std=c++17 --use_fast_math"
+# 611: OpenCV 4 stitching/detail 头文件部分重载虚函数的无害告警
+NVCC_FLAGS="-O3 -DNDEBUG -std=c++17 --use_fast_math -diag-suppress 611"
 
 # ---- vendored libchiaki + bundled libcurl (-M rp 静态链接; 内容哈希 stamp 守卫) ----
 CHIAKI_SRC="$ROOT/third_party/chiaki-ng"
