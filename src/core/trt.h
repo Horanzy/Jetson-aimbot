@@ -63,3 +63,10 @@ std::vector<Detection> nms(const std::vector<Detection>& dets, float thr);
 // BGR (HWC) → RGB CHW 归一化预处理; is_float 选 float/half 输出布局
 void launchPreprocess(const uint8_t* d_bgr, void* d_out, int w, int h,
                       bool is_float, cudaStream_t stream);
+
+// FT601 packed YUV42210 (BT.709 limited, 2 像素/5B) → 居中裁切 + RGB CHW 归一化预处理
+//   (从 src_w×src_h 原始流裁取 [off_x, off_x+w) × [off_y, off_y+h), 系数与
+//    io/ft601_protocol.cu 的 ft601_yuv42210_to_bgr 逐位一致; is_float 选 float/half)
+void launchPreprocessFt601Yuv42210(const uint8_t* d_yuv, void* d_out,
+                                  int src_w, int off_x, int off_y, int w, int h,
+                                  bool is_float, cudaStream_t stream);

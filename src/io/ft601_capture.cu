@@ -243,18 +243,23 @@ bool Ft601Capture::open(std::string& err) {
     return true;
 }
 
+bool Ft601Capture::read_raw(uint8_t* dst, size_t dst_bytes,
+                            std::chrono::steady_clock::time_point& t_delivery) {
+    if (!dst || dst_bytes < (size_t)FT601_FRAME_BYTES) return false;
+    std::unique_lock<std::mutex> lk(impl_->mtx);
+    impl_->cv.wait(lk, [&] {
+        return impl_->seq > impl_->consumed || !impl_->opened.load() ||
+               impl_->stop.load();
+    });
+    if (impl_->seq == impl_->consumed) return false;
+    std::memcpy(dst, impl_->ready.data(), FT601_FRAME_BYTES);
+    impl_->consumed = impl_->seq;
+    t_delivery = impl_->ready_t;
+    return true;
+}
+
 bool Ft601Capture::read(cv::Mat& frame, std::chrono::steady_clock::time_point& t_delivery) {
-    {
-        std::unique_lock<std::mutex> lk(impl_->mtx);
-        impl_->cv.wait(lk, [&] {
-            return impl_->seq > impl_->consumed || !impl_->opened.load() ||
-                   impl_->stop.load();
-        });
-        if (impl_->seq == impl_->consumed) return false;
-        std::memcpy(impl_->consume.data(), impl_->ready.data(), FT601_FRAME_BYTES);
-        impl_->consumed = impl_->seq;
-        t_delivery = impl_->ready_t;
-    }
+    if (!read_raw(impl_->consume.data(), impl_->consume.size(), t_delivery)) return false;
     ft601_yuv42210_to_bgr(impl_->consume.data(), FT601_CROP_W, FT601_CROP_H, frame);
     return true;
 }

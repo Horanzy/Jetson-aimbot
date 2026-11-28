@@ -14,8 +14,11 @@
 #include <cstring>
 #include <vector>
 
+#include <cuda_fp16.h>
+#include <cuda_runtime_api.h>
 #include <opencv2/core.hpp>
 
+#include "core/trt.h"
 #include "io/ft601_protocol.h"
 
 static int g_fail = 0;
@@ -242,12 +245,87 @@ static void test_incomplete() {
     }
 }
 
+static void test_cuda_preprocess() {
+    std::printf("[6] CUDA YUV42210 → RGB CHW 与 CPU 逐位一致性 (640 float + 416 half)\n");
+    std::vector<uint8_t> yuv(FT601_FRAME_BYTES);
+    for (int y = 0; y < FT601_CROP_H; ++y) {
+        for (int x = 0; x < FT601_CROP_W; x += 2) {
+            const int idx = (y * FT601_CROP_W + x) >> 1;
+            const uint16_t cb = (uint16_t)((idx * 17) & 0x3FF);
+            const uint16_t y0 = (uint16_t)((idx * 7) & 0x3FF);
+            const uint16_t y1 = (uint16_t)((idx * 13 + 31) & 0x3FF);
+            const uint16_t cr = (uint16_t)((idx * 23 + 9) & 0x3FF);
+            pack_yuv(cb, y0, y1, cr, yuv.data() + (size_t)idx * 5);
+        }
+    }
+
+    cv::Mat ref_bgr;
+    ft601_yuv42210_to_bgr(yuv.data(), FT601_CROP_W, FT601_CROP_H, ref_bgr);
+
+    void *d_yuv = nullptr, *d_out_f = nullptr, *d_out_h = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_yuv, FT601_FRAME_BYTES));
+    CHECK_CUDA(cudaMemcpy(d_yuv, yuv.data(), FT601_FRAME_BYTES, cudaMemcpyHostToDevice));
+    cudaStream_t stream;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+
+    // (a) 640×640 float 整幅
+    const int n640 = FT601_CROP_W * FT601_CROP_H;
+    CHECK_CUDA(cudaMalloc(&d_out_f, (size_t)3 * n640 * sizeof(float)));
+    launchPreprocessFt601Yuv42210((const uint8_t*)d_yuv, d_out_f,
+                                  FT601_CROP_W, 0, 0, FT601_CROP_W, FT601_CROP_H,
+                                  true, stream);
+    std::vector<float> h_f((size_t)3 * n640);
+    CHECK_CUDA(cudaMemcpyAsync(h_f.data(), d_out_f, h_f.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    float max_err_f = 0.0f;
+    for (int oy = 0; oy < FT601_CROP_H; ++oy) {
+        for (int ox = 0; ox < FT601_CROP_W; ++ox) {
+            const cv::Vec3b px = ref_bgr.at<cv::Vec3b>(oy, ox);
+            const int i = oy * FT601_CROP_W + ox;
+            max_err_f = std::max(max_err_f, std::fabs(h_f[i] - px[2] / 255.0f));
+            max_err_f = std::max(max_err_f, std::fabs(h_f[n640 + i] - px[1] / 255.0f));
+            max_err_f = std::max(max_err_f, std::fabs(h_f[2 * n640 + i] - px[0] / 255.0f));
+        }
+    }
+    CHECK(max_err_f < 1e-6f);
+
+    // (b) 416×416 half 居中裁切 (off_x=off_y=112)
+    const int w416 = 416, h416 = 416, off = (FT601_CROP_W - w416) / 2;
+    const int n416 = w416 * h416;
+    CHECK_CUDA(cudaMalloc(&d_out_h, (size_t)3 * n416 * sizeof(__half)));
+    launchPreprocessFt601Yuv42210((const uint8_t*)d_yuv, d_out_h,
+                                  FT601_CROP_W, off, off, w416, h416,
+                                  false, stream);
+    std::vector<__half> h_h((size_t)3 * n416);
+    CHECK_CUDA(cudaMemcpyAsync(h_h.data(), d_out_h, h_h.size() * sizeof(__half),
+                               cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    float max_err_h = 0.0f;
+    for (int oy = 0; oy < h416; ++oy) {
+        for (int ox = 0; ox < w416; ++ox) {
+            const cv::Vec3b px = ref_bgr.at<cv::Vec3b>(off + oy, off + ox);
+            const int i = oy * w416 + ox;
+            max_err_h = std::max(max_err_h, std::fabs(__half2float(h_h[i]) - px[2] / 255.0f));
+            max_err_h = std::max(max_err_h, std::fabs(__half2float(h_h[n416 + i]) - px[1] / 255.0f));
+            max_err_h = std::max(max_err_h, std::fabs(__half2float(h_h[2 * n416 + i]) - px[0] / 255.0f));
+        }
+    }
+    CHECK(max_err_h < 2e-3f);
+
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    CHECK_CUDA(cudaFree(d_yuv));
+    CHECK_CUDA(cudaFree(d_out_f));
+    CHECK_CUDA(cudaFree(d_out_h));
+}
+
 int main() {
     test_source_name();
     test_convert();
     test_assembler();
     test_incomplete();
     test_no_stitching();
+    test_cuda_preprocess();
     if (g_fail) {
         std::printf("❌ ft601_test: %d 处断言失败\n", g_fail);
         return 1;

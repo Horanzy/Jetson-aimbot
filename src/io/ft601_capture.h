@@ -23,6 +23,9 @@ public:
 
     bool open(std::string& err) override;
     bool read(cv::Mat& frame, std::chrono::steady_clock::time_point& t_delivery) override;
+    // 直接拷贝最新完整帧的原始 packed YUV42210 载荷 (跳过 CPU 色彩转换, 供 GPU 预处理直读)
+    bool read_raw(uint8_t* dst, size_t dst_bytes,
+                  std::chrono::steady_clock::time_point& t_delivery);
     void close() override;
     bool is_open() const override;
 

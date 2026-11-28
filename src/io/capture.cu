@@ -124,7 +124,9 @@ void ai_thread(std::string model_path, int target_cls,
     size_t ivol=volume(real_in),ovol=volume(out_dims);
     size_t ibytes=ivol*elemSize(in_dt),obytes=ovol*elemSize(out_dt);
     size_t bgr_bytes=(size_t)cap_w*cap_h*3;
+    const bool ft601_gpu_direct = ft601_src && (iw <= FT601_CROP_W && ih <= FT601_CROP_H);
     void *d_in=nullptr,*d_out=nullptr,*d_bgr=nullptr,*d_model_bgr=nullptr,*h_out=nullptr;
+    void *h_yuv=nullptr,*d_yuv=nullptr;
     CHECK_CUDA(cudaMalloc(&d_in,ibytes)); CHECK_CUDA(cudaMalloc(&d_out,obytes));
     CHECK_CUDA(cudaMalloc(&d_bgr,bgr_bytes));
     bool need_crop=(iw!=cap_w||ih!=cap_h);
@@ -132,6 +134,10 @@ void ai_thread(std::string model_path, int target_cls,
     else d_model_bgr=d_bgr;
     int m_off_x=(cap_w-iw)/2, m_off_y=(cap_h-ih)/2;
     CHECK_CUDA(cudaHostAlloc(&h_out,obytes,cudaHostAllocDefault));
+    if (ft601_gpu_direct) {
+        CHECK_CUDA(cudaHostAlloc(&h_yuv,FT601_FRAME_BYTES,cudaHostAllocDefault));
+        CHECK_CUDA(cudaMalloc(&d_yuv,FT601_FRAME_BYTES));
+    }
     std::vector<float> ofbuf; if (out_dt==nvinfer1::DataType::kHALF) ofbuf.resize(ovol);
     cudaStream_t stream; CHECK_CUDA(cudaStreamCreate(&stream));
     ctx->setTensorAddress(in_name.c_str(),d_in);
@@ -157,8 +163,14 @@ void ai_thread(std::string model_path, int target_cls,
     // 两条通路互斥: FT601 只在 -d ft601 时构造; UVC 分支不加载 libftd3xx,
     //   也不执行任何 FTDI/USB 初始化。
     std::unique_ptr<FrameSource> src;
-    if (ft601_src) src=std::make_unique<Ft601Capture>();
-    else            src=std::make_unique<GstFrameSource>(pipe_str);
+    Ft601Capture* ft601_cap = nullptr;
+    if (ft601_src) {
+        auto cap = std::make_unique<Ft601Capture>();
+        ft601_cap = cap.get();
+        src = std::move(cap);
+    } else {
+        src = std::make_unique<GstFrameSource>(pipe_str);
+    }
     std::string src_err;
     if (!src->open(src_err)) {
         std::cerr<<"无法打开采集源: "<<src_err<<" ("<<cam_dev<<")\n";
@@ -200,7 +212,10 @@ void ai_thread(std::string model_path, int target_cls,
     auto lat_t0 = std::chrono::steady_clock::now();
 
     while (global_running) {
-        if (!src->read(frame,t_frame)) {
+        const bool ok_read = ft601_gpu_direct
+            ? ft601_cap->read_raw((uint8_t*)h_yuv,FT601_FRAME_BYTES,t_frame)
+            : src->read(frame,t_frame);
+        if (!ok_read) {
             if (!global_running) break;
             // 读失败分两档。零星失败 (偶发 EIO/一帧超时) 等 30 拍 (150ms) 自愈即过;
             //   连续失败 = 流停了 (拔卡/换模/驱动丢流): 采集源是外部条件, 不是本进程的
@@ -227,9 +242,9 @@ void ai_thread(std::string model_path, int target_cls,
             continue;
         }
         read_fails=0;
-        // FT601 的 FPGA 输出固定 640×640; 只有模型输入大于它时才需要上采样
-        //   (正常 640 模型不走这一支)。
-        if (ft601_src && (frame.cols != cap_w || frame.rows != cap_h))
+        // FT601 的 FPGA 输出固定 640×640; 只有模型输入大于它时才走 CPU 上采样
+        //   (正常 ≤640 模型走 GPU 直传 YUV42210, 常规推理帧免 CPU 转 BGR)。
+        if (!ft601_gpu_direct && ft601_src && (frame.cols != cap_w || frame.rows != cap_h))
             cv::resize(frame, frame, cv::Size(cap_w, cap_h), 0, 0, cv::INTER_LINEAR);
         const float conf_thr=g_conf_thr.load(), y_off_pct=g_y_off_pct.load(),
                     fov_r=g_fov_radius.load(), max_v=g_max_v.load();
@@ -240,7 +255,16 @@ void ai_thread(std::string model_path, int target_cls,
         if (fps_dt>=60.0) { std::cout<<"[AI FPS] "<<(int)(fps_cnt/fps_dt)<<" fps (上限 "
                             <<cam_fps<<")\n"; fps_cnt=0; fps_t0=fps_now; }
 
-        cap_img=(preview&&frame.cols>cap_w)?frame(cv::Rect(crop_x,crop_y,cap_w,cap_h)):frame;
+        if (!ft601_gpu_direct)
+            cap_img=(preview&&frame.cols>cap_w)?frame(cv::Rect(crop_x,crop_y,cap_w,cap_h)):frame;
+        bool bgr_ready = !ft601_gpu_direct;
+        auto ensure_bgr = [&]() {
+            if (!bgr_ready) {
+                ft601_yuv42210_to_bgr((const uint8_t*)h_yuv,FT601_CROP_W,FT601_CROP_H,frame);
+                cap_img=frame;
+                bgr_ready=true;
+            }
+        };
 
         // 标定期不跑预处理/推理/NMS: 标定既不需要检测也不需要注入, 省下的 GPU/CPU
         //   正好付相关的账。检测状态自然过期 (g_target 走 TARGET_STALE_MS 超时路径),
@@ -256,17 +280,25 @@ void ai_thread(std::string model_path, int target_cls,
         std::chrono::steady_clock::time_point t_cpu_done{}, t_infer_done{};
         if (!cal_collecting) {
         t_cpu_done=std::chrono::steady_clock::now();
-        CHECK_CUDA(cudaMemcpy2DAsync(d_bgr,(size_t)cap_w*3,
-                     cap_img.data,cap_img.step,
-                     (size_t)cap_w*3,cap_h,cudaMemcpyHostToDevice,stream));
-        if (need_crop) {
-            const uint8_t* src=(const uint8_t*)d_bgr+(size_t)m_off_y*cap_w*3+m_off_x*3;
-            CHECK_CUDA(cudaMemcpy2DAsync(d_model_bgr,(size_t)iw*3,
-                         src,(size_t)cap_w*3,
-                         (size_t)iw*3,ih,cudaMemcpyDeviceToDevice,stream));
+        if (ft601_gpu_direct) {
+            CHECK_CUDA(cudaMemcpyAsync(d_yuv,h_yuv,FT601_FRAME_BYTES,
+                                       cudaMemcpyHostToDevice,stream));
+            launchPreprocessFt601Yuv42210((const uint8_t*)d_yuv,d_in,
+                                          FT601_CROP_W,m_off_x,m_off_y,iw,ih,
+                                          in_dt==nvinfer1::DataType::kFLOAT,stream);
+        } else {
+            CHECK_CUDA(cudaMemcpy2DAsync(d_bgr,(size_t)cap_w*3,
+                         cap_img.data,cap_img.step,
+                         (size_t)cap_w*3,cap_h,cudaMemcpyHostToDevice,stream));
+            if (need_crop) {
+                const uint8_t* src=(const uint8_t*)d_bgr+(size_t)m_off_y*cap_w*3+m_off_x*3;
+                CHECK_CUDA(cudaMemcpy2DAsync(d_model_bgr,(size_t)iw*3,
+                             src,(size_t)cap_w*3,
+                             (size_t)iw*3,ih,cudaMemcpyDeviceToDevice,stream));
+            }
+            launchPreprocess((const uint8_t*)d_model_bgr,d_in,iw,ih,
+                             in_dt==nvinfer1::DataType::kFLOAT,stream);
         }
-        launchPreprocess((const uint8_t*)d_model_bgr,d_in,iw,ih,
-                         in_dt==nvinfer1::DataType::kFLOAT,stream);
         ctx->enqueueV3(stream);
         CHECK_CUDA(cudaMemcpyAsync(h_out,d_out,obytes,cudaMemcpyDeviceToHost,stream));
         CHECK_CUDA(cudaStreamSynchronize(stream));
@@ -347,6 +379,7 @@ void ai_thread(std::string model_path, int target_cls,
             // 640 居中裁切 → 灰度 → 半分辨率 320 相关域 → 3×3 块一维投影相位相关
             //   (先裁切后压缩: 裁切保证标定场居中且与模型解耦, 压缩决定算力; 采样
             //   几何与两方案对照见 core/calib.h 文件头)
+            ensure_bgr();
             const auto t_smp0=std::chrono::steady_clock::now();
             const CalCropRect cr=calib_crop_rect(cap_img.cols,cap_img.rows);
             cv::Mat gray,dm;
@@ -424,6 +457,7 @@ void ai_thread(std::string model_path, int target_cls,
             }
 
             if (!mode.empty()) {
+                ensure_bgr();
                 enqueue_save(make_filepath(out_dir+"/"+mode), cap_img);
                 last_save=now; next_auto=now+roll_auto();
                 if (mode=="fire") ++n_fire;
@@ -435,6 +469,7 @@ void ai_thread(std::string model_path, int target_cls,
         }
 
         if (preview) {
+            ensure_bgr();
             for (auto& d:filtered) {
                 cv::Rect box((int)(d.cx-d.w*.5f+crop_x),(int)(d.cy-d.h*.5f+crop_y),(int)d.w,(int)d.h);
                 box&=cv::Rect(0,0,frame.cols,frame.rows);
@@ -463,6 +498,8 @@ void ai_thread(std::string model_path, int target_cls,
     CHECK_CUDA(cudaFreeHost(h_out));
     CHECK_CUDA(cudaFree(d_in)); CHECK_CUDA(cudaFree(d_out)); CHECK_CUDA(cudaFree(d_bgr));
     if (d_model_bgr!=d_bgr) CHECK_CUDA(cudaFree(d_model_bgr));
+    if (h_yuv) CHECK_CUDA(cudaFreeHost(h_yuv));
+    if (d_yuv) CHECK_CUDA(cudaFree(d_yuv));
     if (collecting_enabled)
         std::cout<<"采集统计: fire="<<n_fire<<" det="<<n_det<<" auto="<<n_auto
                  <<" dropped="<<g_dropped.load()<<"\n";
