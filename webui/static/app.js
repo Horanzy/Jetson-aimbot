@@ -121,7 +121,7 @@ function modeSlotRows() {
       SLOT_SPD.map(sp => sl.mode + "_" + sp.a)));
     out.push({ group: group, key: "l_" + sl.mode, label: "延迟 L (" + sl.lvar + ")",
       type: "num", min: 0, max: 120, step: 0.1, unit: "ms", hot: false, showIfMode: [sl.mode],
-      info: "本输出模式的环路延迟 ms —— 标定成功就写进这一格, 也可手填。控制律带宽由它导出 (wn=(90°−PM)π/180/L), 所以它是唯一进运行态的标定量, 越准越好; 另两套输出的延迟各有自己的槽, 标定与保存都不会碰。缺行/缺值时固件按 60 兜底。❄ 冷参数 (下次【启动】生效)。" });
+      info: "本输出模式的采集环路延迟 ms (L_cap = 命令 → 帧到齐) —— 标定成功就写进这一格, 也可手填。运行时固件自动叠加实时 CPU 处理与推理耗时形成总延迟 L_total, 再由它导出控制律带宽 (wn=(90°−PM)π/180/L_total)。另几套输出的延迟各有自己的槽, 标定与保存都不会碰。缺行/缺值时固件按 60 兜底。❄ 冷参数 (下次【启动】生效)。" });
     SLOT_SPD.forEach(sp => out.push({ group: group, key: sl.mode + "_" + sp.a,
       label: sp.label, type: "num", min: 1, max: 10000, step: 1, hot: true, showIfMode: [sl.mode],
       info: sp.info + " 本槽 " + sl.base + "。🔥 热参数 (" + sp.hot + "), 当前实例跑的就是本模式时保存即生效。" }));
@@ -366,6 +366,8 @@ function renderTopbar() {
   if (inst.state === "running" && inst.profile && inst.profile !== S.selected)
     chips.push(`<span class="chip warn">运行的是「${esc(inst.display_name || inst.profile)}」</span>`);
   if (inst.fps != null) chips.push(`<span class="chip accent">FPS <b>${inst.fps}</b></span>`);
+  if (inst.latency && inst.latency.total != null)
+    chips.push(`<span class="chip accent" title="总延迟 ${inst.latency.total.toFixed(1)} = 采集 ${inst.latency.cap.toFixed(1)} + CPU ${inst.latency.cpu.toFixed(1)} + 推理 ${inst.latency.infer.toFixed(1)} ms">延迟 <b>${inst.latency.total.toFixed(1)}ms</b></span>`);
   if (tel) {
     if (tel.cpu != null) chips.push(`<span class="chip">CPU <b>${tel.cpu}%</b></span>`);
     if (tel.gpu != null) chips.push(`<span class="chip">GPU <b>${tel.gpu}%</b></span>`);
@@ -458,13 +460,45 @@ function renderRunTab() {
     { k: "GPU", v: tel && tel.gpu != null ? tel.gpu : "—", small: "%" },
     { k: "内存", v: tel && tel.mem ? tel.mem.percent : "—", small: tel && tel.mem ? "· " + tel.mem.used_mb + "MB" : "" },
     { k: "SoC 温度", v: soc != null ? soc.toFixed(0) : "—", small: "°C", cls: soc >= 85 ? "err" : soc >= 70 ? "warn" : "" },
-    { k: "标定延迟 L (" + esc(lVar) + ")", v: calib ? calib.l : "—",
+    { k: "标定采集延迟 (" + esc(lVar) + ")", v: calib ? calib.l : "—",
       small: "ms · " + (inst.calib_live ? "运行中回执" : "脚本值"),
-      t: "本输出模式的延迟: " + lVar + " (三套输出各一格, 互不覆盖)。标定只出这一个量, 由它导出控制律带宽; 手感由「延迟与拉枪倍率」那组的四个倍率调 — 固件不写它们。也可在参数页手填。" },
+      t: "本输出模式的采集延迟 L_cap: " + lVar + " (各输出模式独立一格, 互不覆盖)。运行时固件会在此基础上叠加实时 CPU 与推理延迟形成总延迟 L_total, 由总延迟导出控制律带宽; 手感由「延迟与拉枪倍率」那组的四个倍率调。也可在参数页手填。" },
     { k: "热参数通道", v: inst.state === "running" ? (inst.hot_capable ? "已启用" : "不可用") : (S.state.scan.binary && S.state.scan.binary.hot_capable ? "固件支持" : "固件不支持"), small: inst.hot_port ? ":" + inst.hot_port : "", cls: (inst.state === "running" && !inst.hot_capable) ? "warn" : (inst.hot_capable ? "ok" : "") },
   ];
   $("#statusCards").innerHTML = cards.map(c =>
     `<div class="stat ${c.cls || ""}"${c.t ? ` title="${esc(c.t)}"` : ""}><div class="k">${c.k}</div><div class="v">${c.v}<small>${c.small || ""}</small></div></div>`).join("");
+
+  // 环路延迟分解卡 (采集 L_cap + CPU 处理 + 推理 = 总延迟 L_total)
+  const lat = inst.latency;
+  const latCap = lat && lat.cap != null ? lat.cap.toFixed(1)
+               : (calib && calib.l != null ? Number(calib.l).toFixed(1) : "—");
+  const latCpu = lat && lat.cpu != null ? lat.cpu.toFixed(1) : "—";
+  const latInfer = lat && lat.infer != null ? lat.infer.toFixed(1) : "—";
+  const latTotal = lat && lat.total != null ? lat.total.toFixed(1) : "—";
+  const latItems = [
+    { cls: "cap",   label: "采集延迟 (L_cap)",  val: latCap,   sub: (lat ? "运行中 · " : "脚本 · ") + esc(lVar) },
+    { cls: "cpu",   label: "CPU 处理",          val: latCpu,   sub: "帧到齐 → 图像就绪" },
+    { cls: "infer", label: "推理延迟",          val: latInfer, sub: "GPU 预处理 + TRT + 解码" },
+    { cls: "total", label: "总延迟 (L_total)",  val: latTotal, sub: "控制律实际带宽依据", isTotal: true },
+  ];
+  $("#latGrid").innerHTML = latItems.map(it =>
+    `<div class="lat-item${it.isTotal ? " lat-total" : ""}">` +
+      `<div class="k">${it.isTotal ? "" : `<i class="lat-dot lat-seg-${it.cls}"></i>`}${it.label}</div>` +
+      `<div class="v">${it.val}<small>ms</small></div>` +
+      `<div class="lat-sub">${it.sub}</div>` +
+    `</div>`
+  ).join("");
+  if (lat && lat.total > 0) {
+    const pCap = Math.max(0, lat.cap / lat.total * 100);
+    const pCpu = Math.max(0, lat.cpu / lat.total * 100);
+    const pInf = Math.max(0, lat.infer / lat.total * 100);
+    $("#latBar").innerHTML =
+      `<div class="lat-seg-cap" style="width:${pCap.toFixed(1)}%" title="采集 ${lat.cap.toFixed(1)}ms (${pCap.toFixed(0)}%)"></div>` +
+      `<div class="lat-seg-cpu" style="width:${pCpu.toFixed(1)}%" title="CPU ${lat.cpu.toFixed(1)}ms (${pCpu.toFixed(0)}%)"></div>` +
+      `<div class="lat-seg-infer" style="width:${pInf.toFixed(1)}%" title="推理 ${lat.infer.toFixed(1)}ms (${pInf.toFixed(0)}%)"></div>`;
+  } else {
+    $("#latBar").innerHTML = "";
+  }
 
   // 运行横幅
   const rb = $("#runBanner");

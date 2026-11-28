@@ -19,8 +19,9 @@ public:
     // 打开源; 失败时 err 说明原因 (调用方打印并退出/重建)
     virtual bool open(std::string& err) = 0;
 
-    // 阻塞取下一帧 (BGR 8-bit); t_delivery = 该帧的交付时刻 (取帧返回处), 标定与
-    //   估计器以它为时间锚点 —— 其后的推理/解码由律的 age 与 gap_scale 承载。
+    // 阻塞取下一帧 (BGR 8-bit); t_delivery = 帧到齐交付时刻 (取帧返回处):
+    //   标定以它为锚测纯采集/物理环路延迟 L_cap (命令 → 帧到齐), 常规帧以此作为
+    //   CPU 处理段 L_cpu 的起点, 与推理段 L_infer 共同组成总延迟 L_total。
     //   返回 false = 源已停止或不可恢复 (调用方重建)
     virtual bool read(cv::Mat& frame, std::chrono::steady_clock::time_point& t_delivery) = 0;
 

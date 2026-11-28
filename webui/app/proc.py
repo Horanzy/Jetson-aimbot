@@ -32,6 +32,7 @@ from . import discover
 
 HANDSHAKE_RE = re.compile(r"热参数通道: 127\.0\.0\.1:(\d+)")
 FPS_RE = re.compile(r"\[AI FPS\] (\d+) fps")
+LAT_RE = re.compile(r"\[LAT\]\s+cap=([0-9.]+)\s+cpu=([0-9.]+)\s+infer=([0-9.]+)\s+total=([0-9.]+)\s+ms")
 CALIB_RE = re.compile(r"\[标定\] L=([0-9.eE+-]+) ms")
 # [SAVE] fire  (fire=12 det=3 auto=1 drop=0) — 每张截图一行, 计数是固件的累计值
 SAVE_RE = re.compile(r"\[SAVE\]\s*\S+\s*\(fire=(\d+) det=(\d+) auto=(\d+)")
@@ -40,8 +41,8 @@ STATS_RE = re.compile(r"采集统计: fire=(\d+) det=(\d+) auto=(\d+)")
 MODEL_RE = re.compile(r"模型:\s*(\S+)\s+(\d+)x(\d+)(?:\s+(\d+)类)?")
 # 这几类高频/低信息行不推进页面日志流 (原始环里照存, /api/logs/current 下载仍是全量);
 # [SAVE] 的信息改由截图卡片承载, [AI FPS] 由帧率卡片 + AI FPS 历史面板承载,
-# 每 60s 一行的报告率观测 ([USB-HID]/[PAD-USB], 需 SSH 看控制台) 不进页面流
-HIDDEN_IN_STREAM = ("[SAVE]", "[AI FPS]", "[USB-HID]", "[PAD-USB]")
+# [LAT] 由环路延迟分解卡片与顶栏芯片承载, 每 60s 一行的报告率观测 ([USB-HID]/[PAD-USB], 需 SSH 看控制台) 不进页面流
+HIDDEN_IN_STREAM = ("[SAVE]", "[AI FPS]", "[LAT]", "[USB-HID]", "[PAD-USB]")
 FPS_HIST_MAX = 720                     # 60s 一读 → 12h 会话覆盖
 
 RUNNING_STATES = ("starting", "running", "stopping")
@@ -241,6 +242,7 @@ class InstanceManager:
         self.cap_counts = None              # 本次运行截图累计 {"fire","det","auto"}; 来自 [SAVE]
         self.model_info = None              # 本次运行模型信息 {"arch","size","classes"}; 来自 "模型:" 行
         self.calib_live = None              # 运行中标定回执 {"s","l"}
+        self.latency = None                 # 实时延迟分解 {"cap","cpu","infer","total"}; 来自 [LAT] 行
         self.history = self._load_history()
 
     # ---------- 日志 ----------
@@ -296,6 +298,7 @@ class InstanceManager:
                 "error": self.error, "steps": [dict(s) for s in self.steps],
                 "hot_capable": self.hot_capable, "hot_port": self.hot_port,
                 "fps": self.fps, "calib_live": self.calib_live,
+                "latency": dict(self.latency) if self.latency else None,
                 "capture": dict(self.cap_counts) if self.cap_counts else None,
                 "model_info": dict(self.model_info) if self.model_info else None,
                 "fps_epoch": self.fps_epoch,
@@ -356,6 +359,7 @@ class InstanceManager:
                 self.cap_counts = {"fire": 0, "det": 0, "auto": 0}
                 self.model_info = None
                 self.calib_live = None
+                self.latency = None
                 self.steps = [{"name": n, "status": "pending", "detail": "", "ms": 0}
                               for n in STEP_NAMES]
                 self._append_log("════ 启动 %s (%s) ════" % (display_name, profile))
@@ -484,6 +488,17 @@ class InstanceManager:
                     self.calib_live = {"l": float(m.group(1))}
                 except ValueError:
                     pass
+            m = LAT_RE.search(line)
+            if m:
+                try:
+                    self.latency = {
+                        "cap": float(m.group(1)),
+                        "cpu": float(m.group(2)),
+                        "infer": float(m.group(3)),
+                        "total": float(m.group(4)),
+                    }
+                except ValueError:
+                    pass
             self._append_log(line)
         try:
             proc.stdout.close()
@@ -590,6 +605,7 @@ class InstanceManager:
             self.fps_epoch += 1             # 同上: 旧会话的读数从此不再存在
             self.cap_counts = None
             self.model_info = None
+            self.latency = None
             self.hot_capable = bool(info.get("hot_capable"))
             self.hot_port = hot_port_default if self.hot_capable else None
             self.steps = [{"name": "孤儿认领", "status": "ok",

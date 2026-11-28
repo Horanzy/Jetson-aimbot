@@ -1,10 +1,18 @@
 // ============================================================================
 //  capture.cu — ai_thread 的实现: 引擎反序列化与张量绑定, GStreamer 管道搭建
-//    (整幅预览 / 居中裁剪两种管道), 逐帧采集 → 预处理 → 推理 → 输出解析 →
-//    NMS → FOV 目标筛选 → estimator_step (时间锚点 = 采集源交付时刻, 其后的
-//    转换/推理由律的 age 与 gap_scale 承载, 不进标定 L); 标定采样 (640 居中裁切 → 320 相关域 →
+//    (整幅预览 / 居中裁剪两种管道), 逐帧采集 → CPU 图像就绪 → 推理 → 输出解析 →
+//    NMS → FOV 目标筛选 → estimator_step; 标定采样 (640 居中裁切 → 320 相关域 →
 //    3×3 块一维投影相位相关 → 静止簇剔除取中位, 见 core/calib.h) 与
 //    g_calib_request 驱动的拟合/回写, 三源截图入队与预览叠加。
+//    四时间戳延迟分解: 标定以帧到齐时刻 t_frame 为锚, 测得纯采集/物理环路延迟
+//    L_cap (命令 → 帧到齐, 回写 <MODE>_L_EST); 常规推理帧在帧到齐 t_frame、
+//    CPU 处理完毕 t_cpu_done (resize/crop 就绪, GPU 拷贝前)、推理完毕 t_infer_done
+//    (CUDA H2D/预处理/TRT/D2H/解码/NMS/目标筛选完毕) 分别取钟, 得到
+//    L_cpu = t_cpu_done − t_frame、L_infer = t_infer_done − t_cpu_done 与
+//    总延迟 L_total = L_cap + L_cpu + L_infer。estimator_step 以 t_infer_done
+//    与 L_total 入账 (t_pub = t_infer_done 使控制拍 age 从坐标到手起算, 不误触发
+//    gap_scale 衰减; wn 取总延迟带宽; 且 t_pub − L_total = t_frame − L_cap 使
+//    自身运动账本对齐不变), 每 2s 打印 [LAT] 分解行供 WebUI 展示。
 //    标定期间**整条推理链跳过** (标定既不需要检测也不需要注入, 省下的 GPU/CPU 付
 //    相关的账; 发布的目标自然过期, 跑完首次检测经既有 TRACK_JUMP_GATE 重锁)。
 // ============================================================================
@@ -185,6 +193,11 @@ void ai_thread(std::string model_path, int target_cls,
     std::chrono::steady_clock::time_point t_frame;
     int read_fails=0;
     long fps_cnt=0; auto fps_t0=std::chrono::steady_clock::now();
+    constexpr double LAT_REPORT_SEC = 2.0;   // 与 WebUI 2s 遥测节拍一致
+    double lat_cpu_sum = 0.0, lat_infer_sum = 0.0;
+    long lat_cnt = 0;
+    float last_cpu_ms = 0.0f, last_infer_ms = 0.0f;
+    auto lat_t0 = std::chrono::steady_clock::now();
 
     while (global_running) {
         if (!src->read(frame,t_frame)) {
@@ -240,7 +253,9 @@ void ai_thread(std::string model_path, int target_cls,
         was_collecting=cal_collecting;
 
         std::vector<Detection> filtered;
+        std::chrono::steady_clock::time_point t_cpu_done{}, t_infer_done{};
         if (!cal_collecting) {
+        t_cpu_done=std::chrono::steady_clock::now();
         CHECK_CUDA(cudaMemcpy2DAsync(d_bgr,(size_t)cap_w*3,
                      cap_img.data,cap_img.step,
                      (size_t)cap_w*3,cap_h,cudaMemcpyHostToDevice,stream));
@@ -301,11 +316,32 @@ void ai_thread(std::string model_path, int target_cls,
                 best_dist=dist;best_dx=dx;best_dy=dy;found=true;
                 best_bw=d.w;best_bh=d.h; } }
 
-        auto now=std::chrono::steady_clock::now();
-        // 自身运动换算的账本来源与逐轴比例在 estimator_step 内部按输出模式取
-        //   (一次快照, 见 core/estimator.cu)
-        float dt=estimator_step(est,t_frame,found,best_dx,best_dy,
-                                best_bw,best_bh,l_est,max_v);
+        float dt=0.0f;
+        std::chrono::steady_clock::time_point now;
+        if (!cal_collecting) {
+            t_infer_done=std::chrono::steady_clock::now();
+            now=t_infer_done;
+            const float cpu_ms=std::max(0.0f,(float)elapsed_ms(t_cpu_done,t_frame));
+            const float infer_ms=std::max(0.0f,(float)elapsed_ms(t_infer_done,t_cpu_done));
+            const float l_total=l_est+cpu_ms+infer_ms;
+            lat_cpu_sum+=cpu_ms; lat_infer_sum+=infer_ms; ++lat_cnt;
+            if (elapsed_ms(t_infer_done,lat_t0)>=LAT_REPORT_SEC*1000.0 && lat_cnt>0) {
+                last_cpu_ms=(float)(lat_cpu_sum/(double)lat_cnt);
+                last_infer_ms=(float)(lat_infer_sum/(double)lat_cnt);
+                const float avg_total=l_est+last_cpu_ms+last_infer_ms;
+                printf("[LAT] cap=%.1f cpu=%.1f infer=%.1f total=%.1f ms\n",
+                       (double)l_est,(double)last_cpu_ms,(double)last_infer_ms,(double)avg_total);
+                fflush(stdout);
+                lat_cpu_sum=0.0; lat_infer_sum=0.0; lat_cnt=0; lat_t0=t_infer_done;
+            }
+            // 自身运动换算的账本来源与逐轴比例在 estimator_step 内部按输出模式取
+            //   (一次快照, 见 core/estimator.cu); 以 t_infer_done 与总延迟 L_total 入账
+            dt=estimator_step(est,t_infer_done,found,best_dx,best_dy,
+                              best_bw,best_bh,l_total,max_v);
+        } else {
+            now=std::chrono::steady_clock::now();
+            dt=estimator_step(est,t_frame,false,0,0,0,0,l_est,max_v);
+        }
 
         if (cal_collecting) {
             // 640 居中裁切 → 灰度 → 半分辨率 320 相关域 → 3×3 块一维投影相位相关
@@ -364,7 +400,13 @@ void ai_thread(std::string model_path, int target_cls,
                     if (cal_writeback(cal_var,cr,persist_path))
                         std::cout<<"[标定] 已回写 "<<persist_path<<" ("<<cal_var<<")\n";
                     else std::cerr<<"[标定] 回写失败\n"; }
-                l_est=cr.l_est;      // 只标延迟: 唯一进运行态的标定量
+                l_est=cr.l_est;      // 只标采集延迟: 唯一回写项
+                const float total_now=l_est+last_cpu_ms+last_infer_ms;
+                printf("[标定] 延迟分解: 采集 %.1f + CPU %.1f + 推理 %.1f = 总计 %.1f ms\n",
+                       (double)l_est,(double)last_cpu_ms,(double)last_infer_ms,(double)total_now);
+                printf("[LAT] cap=%.1f cpu=%.1f infer=%.1f total=%.1f ms\n",
+                       (double)l_est,(double)last_cpu_ms,(double)last_infer_ms,(double)total_now);
+                fflush(stdout);
             } else std::cout<<"[标定] 失败, 未回写 (无编造的值)\n";
             g_calib_done=done;
         }

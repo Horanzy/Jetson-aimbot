@@ -45,6 +45,15 @@
 
       <div class="cards" id="statusCards"></div>
 
+      <div class="card" id="latencyCard">
+        <div class="card-hd">
+          <h3>环路延迟分解</h3>
+          <span class="hint" id="latHint">总延迟 = 采集 + CPU 处理 + 推理 (运行中每 2s 实测刷新)</span>
+        </div>
+        <div class="lat-grid" id="latGrid"></div>
+        <div class="lat-bar" id="latBar"></div>
+      </div>
+
       <div class="card" id="calibCard">
         <div class="card-hd">
           <h3>标定 — 只测环路延迟 L</h3>
