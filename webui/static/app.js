@@ -921,7 +921,7 @@ function appendTaskLog(tid, lines) {
 function renderSettings() {
   const st = S.state, cfg = st.config, scan = st.scan;
   if (document.activeElement !== $("#rootInput")) $("#rootInput").value = cfg.deploy_root;
-  $("#bindSel").value = cfg.bind;
+  if (document.activeElement !== $("#bindSel")) $("#bindSel").value = cfg.bind;
   if (document.activeElement !== $("#portInput")) $("#portInput").value = cfg.port;
   if (document.activeElement !== $("#tokenInput")) $("#tokenInput").value = cfg.token;
   $("#pwState").textContent = cfg.has_password
@@ -941,6 +941,67 @@ function renderSettings() {
   $("#rootState").textContent = "根: " + cfg.deploy_root + (scan.status === "ok" ? " ✓" : " ✗");
 }
 
+function applyScanUpdate(newScan) {
+  const prevSaved = Object.assign({}, S.savedParams || {});
+  S.state.scan = newScan;
+  const profs = profsSafe();
+  if (!profs.find(p => p.file === S.selected)) {
+    selectProfile(pickDefaultProfile(), { force: true });
+    return;
+  }
+  const p = curProfile();
+  const fresh = Object.assign({}, blankParams(), p ? p.script_params : {});
+  S.savedParams = Object.assign({}, fresh);
+
+  const visKeys = ["output_mode", "capture_source", "capture_enabled"];
+  const visChanged = !S.dirty && visKeys.some(k => !sameVal(prevSaved[k], fresh[k]));
+  const pg = $("#paramGroups");
+  if (visChanged && pg && !pg.contains(document.activeElement)) {
+    S.params = Object.assign({}, fresh);
+    renderParams();
+    renderParamsMeta();
+    return;
+  }
+
+  PARAM_DEFS.forEach(d => {
+    const userEdited = S.dirty && !sameVal(S.params[d.key], prevSaved[d.key]);
+    if (!userEdited && !sameVal(S.params[d.key], fresh[d.key])) {
+      S.params[d.key] = fresh[d.key];
+      const el = pg ? pg.querySelector(`[data-pk="${d.key}"]`) : null;
+      if (el && document.activeElement !== el) {
+        if (d.type === "bool") el.checked = !!fresh[d.key];
+        else el.value = fresh[d.key] == null ? "" : String(fresh[d.key]);
+      }
+    }
+    if (d.type === "engine" || d.type === "camera" || d.type === "dataset") {
+      const el = pg ? pg.querySelector(`[data-pk="${d.key}"]`) : null;
+      if (el && document.activeElement !== el) {
+        const val = S.params[d.key];
+        let items = [];
+        if (d.type === "engine") {
+          items = (newScan.engines || []).map(e => ({ v: e.path, t: e.path }));
+        } else if (d.type === "camera") {
+          items = (newScan.cameras || []).map(c => ({ v: c.value, t: c.label }));
+        } else {
+          items = (newScan.dataset_dirs || []).map(n => ({ v: "dataset/" + n, t: "dataset/" + n }));
+          items.unshift({ v: "dataset/" + (S.selected || "game"), t: "dataset/" + (S.selected || "game") + " (建议)" });
+        }
+        const optSig = JSON.stringify(items) + "|" + String(val);
+        if (el.dataset.optSig !== optSig) {
+          el.dataset.optSig = optSig;
+          const tmp = document.createElement("div");
+          tmp.innerHTML = dynSelect(d.key, val, items, d.type === "engine" ? "先去 convert" : d.type === "camera" ? "未发现采集卡" : "未设置");
+          const newSel = tmp.firstElementChild;
+          if (newSel) el.innerHTML = newSel.innerHTML;
+          el.value = val == null ? "" : String(val);
+        }
+      }
+    }
+  });
+  S.dirty = PARAM_DEFS.some(d => !sameVal(S.params[d.key], S.savedParams[d.key]));
+  renderParamsMeta();
+}
+
 /* ================= WebSocket ================= */
 function connectWS() {
   if (S.ws) { try { S.ws.close(); } catch (e) { } }
@@ -958,9 +1019,7 @@ function connectWS() {
       renderFpsPanel();
     }
     if (m.scan) {
-      S.state.scan = m.scan;                 // 服务端 ~5s 重扫: 脚本被 SSH 改动能到达页面
-      if (!S.dirty) selectProfile(S.selected, { force: true });   // 表单干净 → 自动跟随脚本现值
-      else renderParamsMeta();               // 有未保存改动 → 不覆盖正在编辑的表单
+      applyScanUpdate(m.scan);               // 服务端 ~5s 重扫: 只在真正变化时非破坏性同步
     }
     S.state.instance = m.instance;
     S.state.tasks = m.tasks;
@@ -1058,6 +1117,9 @@ function bindEvents() {
       S.params[k] = e.target.checked;
       if (d.captureSwitch) renderParams();          // 开关控制整组显隐
     } else S.params[k] = e.target.value;
+    if (k === "capture_source") {
+      renderParams();
+    }
     if (k === "output_mode") {                       // 模式决定 -D 与 -P/-T 哪一组可见
       renderParams();
       // 切槽 = 换显示的另一组 5 个值; 保存只提交本槽, 所以另两槽未保存的改动不会被提交

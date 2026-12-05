@@ -718,6 +718,11 @@ def api_rp_probe(inp: RpProbeIn):
 
 # ---------- WebSocket ----------
 
+def _scan_sig(scan: dict) -> dict:
+    """扫描快照的变更判据: 剔除每次扫盘都会变的 scanned_at 时间戳。"""
+    return {k: v for k, v in scan.items() if k != "scanned_at"}
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket, token: str = Query(""), since: int = 0):
     if not _token_ok(token):
@@ -729,7 +734,7 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(""), since: int = 0):
     fps_i = 0                            # 每连接独立的 FPS 读数游标 (from=0 → 前端整表替换)
     task_seqs = {}
     last_tel = 0.0
-    last_scan = None
+    last_scan_sig = _scan_sig(S.scan())
     tick = 0
     try:
         while True:
@@ -757,8 +762,9 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(""), since: int = 0):
             if lines:
                 msg["log"] = lines
             scan = S.scan()
-            if scan != last_scan:
-                last_scan = scan
+            sig = _scan_sig(scan)
+            if sig != last_scan_sig:
+                last_scan_sig = sig
                 msg["scan"] = scan
             # FPS 读数增量: 游标是**本连接**的状态, 而历史会被重启/认领清空 (下标回到 0) ——
             #   不清零则本连接的游标停在旧会话的条数上, 页面从此收不到新读数 (旧会话的条数
