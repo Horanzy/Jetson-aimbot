@@ -555,6 +555,10 @@ int main() {
         CHECK(own_motion_is_pad()
               && std::fabs(est_pad.R_est[0] - (double)(KFIU_NOISE_STD * KFIU_NOISE_STD)) < 1e-6,
               "pad 模式 R_floor 仅含标称检测噪声方差 (无 count 量化项)");
+        estimator_step(est_pad, shift_ms(t0, 250.0), false, 0.0f, 0.0f, 0.0f, 0.0f, 50.0f, 2.0f, 120);
+        const float cal_dt = estimator_step(est_pad, shift_ms(t0, 258.33), false, 0.0f, 0.0f, 0.0f, 0.0f, 50.0f, 2.0f, 120);
+        CHECK(std::fabs(cal_dt - 8.33f) < 0.2f,
+              "found=false (标定采集期) 返回真实帧间隔而非卡在 100ms");
         own_motion_ledger_set(false);
     }
 

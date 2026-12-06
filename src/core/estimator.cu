@@ -108,6 +108,12 @@ float estimator_step(EstimatorState& st, std::chrono::steady_clock::time_point n
                      bool found, float best_dx, float best_dy,
                      float box_w, float box_h, float l_est, float max_v,
                      int cam_fps) {
+    const double frame_dt_ms = st.have_frame_prev
+        ? std::clamp(elapsed_ms(now, st.t_frame_prev), 1.0, 100.0)
+        : (double)KFIU_DT0;
+    st.t_frame_prev = now;
+    st.have_frame_prev = true;
+
     const double raw_dt = st.filt_init ? elapsed_ms(now, st.t_prev) : (double)KFIU_DT0;
     const double dt = std::clamp(raw_dt, 1.0, 100.0);
 
@@ -262,5 +268,5 @@ float estimator_step(EstimatorState& st, std::chrono::steady_clock::time_point n
         std::lock_guard<std::mutex> lk(g_target.mtx);
         g_target.valid = false;
     }
-    return (float)dt;
+    return (float)frame_dt_ms;
 }

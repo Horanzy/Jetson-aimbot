@@ -32,6 +32,8 @@ struct EstimatorState {
     double v_res_prev[2] = {0.0, 0.0};
     double last_bl[2] = {0.0, 0.0};
     uint32_t int_clear_seq[2] = {0, 0};
+    bool have_frame_prev = false;
+    std::chrono::steady_clock::time_point t_frame_prev = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point t_prev = std::chrono::steady_clock::now();
 };
 
