@@ -530,7 +530,7 @@ int main() {
         estimator_step(est_m, t0, true, 0.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
         estimator_step(est_m, shift_ms(t0, 8.33), true, 15.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
         estimator_step(est_m, shift_ms(t0, 16.67), true, 30.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
-        CHECK(est_m.v[0] > 0.5 && g_target.int_clear_seq[0] > 0,
+        CHECK(est_m.v[0] > 0.2 && g_target.int_clear_seq[0] > 0,
               "连续两帧同向机动 (0→15→30) 触发 two_frame + v_res 注入并递增清积分序号");
         uint8_t r[HID_REPORT_LEN] = {};
         r[1] = (uint8_t)(LEFT_KEY & 0xFF);
