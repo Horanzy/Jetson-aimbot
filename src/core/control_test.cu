@@ -39,6 +39,7 @@
 #include "core/state.h"
 #include "io/calib_run.h"      // CAL_VAR_HID/CAL_VAR_PAD/CAL_VAR_P5G (回写 VAR 名)
 #include "io/hotctl.h"
+#include "io/pad_output.h"
 
 static int g_fail = 0;
 
