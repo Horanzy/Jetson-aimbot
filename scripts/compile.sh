@@ -90,7 +90,7 @@ for m in $MODULES; do
     OBJS="$OBJS $obj"
 done
 
-# 链接: 控制律 ff_pi_acc + 可选训练数据采集 (截图写盘需要 imgcodecs)
+# 链接: 控制律 kf_iu + 可选训练数据采集 (截图写盘需要 imgcodecs)
 # shellcheck disable=SC2086
 $NVCC $OBJS $LIBS $OCV -lopencv_imgcodecs $TRT -o "$BIN/aimbot"
 

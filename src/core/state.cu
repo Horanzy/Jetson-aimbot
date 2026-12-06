@@ -41,6 +41,7 @@ std::atomic<bool>  g_ads_down{false};                // ADS 键状态 (控制拍
 TargetState g_target;
 
 CountsHistory g_counts;
+CmdHistory g_cmd_hist;
 
 std::queue<SaveTask> g_save_q;
 std::mutex g_save_mtx;

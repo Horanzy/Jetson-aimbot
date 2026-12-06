@@ -310,26 +310,33 @@ int main() {
         const auto cap_cmd = [](int spd_x, int spd_y, float plx, float ply,
                                 float& ox, float& oy) {
             g_spd_x.store(spd_x); g_spd_y.store(spd_y);
+            g_target.reset();
             { std::lock_guard<std::mutex> lk(g_target.mtx);
               g_target.px = plx; g_target.py = ply;
-              g_target.vx = 0; g_target.vy = 0;
-              g_target.ax_e = g_target.ay_e = 0;
-              g_target.last_dt = PRED_DT0; g_target.last_alpha = PRED_ALPHA0;
-              g_target.last_beta = PRED_BETA0; g_target.cs = 0;
+              g_target.l_est_ms = 50.0f;
               g_target.valid = true; g_target.t_pub = std::chrono::steady_clock::now(); }
             control_apply_pad(120, LEFT_KEY, ox, oy);               // -k both: RT 单独即开门
         };
         float ox = 0, oy = 0;
-        cap_cmd(100, 100, -900.0f, -900.0f, ox, oy);
-        CHECK(ox == -std::min(2.0f, GAIN_PAD_BASE / 1000.0f)
-              && oy == -std::min(2.0f, GAIN_PAD_BASE / 1000.0f),
-              "spd=100: 帽 = min(-x, 3000/1000) = -x (2.0 px/ms), 命令饱和后落在帽上");        // spd=500 → 有效满偏屏速 600 px/s = 0.6 px/ms < -x → 帽由有效增益给出
-        cap_cmd(500, 500, -900.0f, -900.0f, ox, oy);
-        CHECK(std::fabs(ox + 0.6f) < 1e-4f && std::fabs(oy + 0.6f) < 1e-4f,
-              "spd=500: 帽 = A_eff/1000 = 0.6 px/ms (注入通道打满即该轴满偏行程)");
-        cap_cmd(500, 100, -900.0f, -900.0f, ox, oy);
-        CHECK(std::fabs(ox + 0.6f) < 1e-4f && std::fabs(oy + 2.0f) < 1e-4f,
-              "逐轴独立: x 轴按 spdx 收帽, y 轴不受扰");
+        cap_cmd(100, 100, -900.0f, 0.0f, ox, oy);
+        CHECK(ox == -std::min(2.0f, GAIN_PAD_BASE / 1000.0f),
+              "spd=100 X 轴: 帽 = min(-x, 3000/1000) = -x (2.0 px/ms), 命令饱和后落在帽上");
+        cap_cmd(100, 100, 0.0f, -900.0f, ox, oy);
+        CHECK(oy == -std::min(2.0f, GAIN_PAD_BASE / 1000.0f),
+              "spd=100 Y 轴: 帽 = min(-x, 3000/1000) = -x (2.0 px/ms), 命令饱和后落在帽上");
+        // spd=500 → 有效满偏屏速 600 px/s = 0.6 px/ms < -x → 帽由有效增益给出
+        cap_cmd(500, 500, -900.0f, 0.0f, ox, oy);
+        CHECK(std::fabs(ox + 0.6f) < 1e-4f,
+              "spd=500 X 轴: 帽 = A_eff/1000 = 0.6 px/ms (注入通道打满即该轴满偏行程)");
+        cap_cmd(500, 500, 0.0f, -900.0f, ox, oy);
+        CHECK(std::fabs(oy + 0.6f) < 1e-4f,
+              "spd=500 Y 轴: 帽 = A_eff/1000 = 0.6 px/ms");
+        cap_cmd(500, 100, -900.0f, 0.0f, ox, oy);
+        CHECK(std::fabs(ox + 0.6f) < 1e-4f,
+              "逐轴独立: x 轴按 spdx 收帽 (0.6 px/ms)");
+        cap_cmd(500, 100, 0.0f, -900.0f, ox, oy);
+        CHECK(std::fabs(oy + 2.0f) < 1e-4f,
+              "逐轴独立: y 轴不受 x 扰动 (2.0 px/ms)");
         { std::lock_guard<std::mutex> lk(g_target.mtx); g_target.valid = false; }
         g_max_v.store(saved_max);
         g_spd_x.store(saved_x); g_spd_y.store(saved_y);
@@ -341,7 +348,7 @@ int main() {
         g_spd_x.store(SPD_BASE); g_spd_y.store(SPD_BASE);
         g_ads_spd_x.store(SPD_BASE); g_ads_spd_y.store(SPD_BASE);
         own_motion_ledger_set(false);
-        CHECK(&own_motion_ledger() == &g_counts, "hid 路由 = g_counts");
+        CHECK(!own_motion_is_pad() && &own_motion_ledger() == &g_counts, "hid 路由 = g_counts");
         LedgerPxScale hsc = own_motion_scale();
         CHECK(hsc.x == S_HID_BASE && hsc.y == S_HID_BASE,
               "hid 比例 = 该轴有效灵敏度 (spd=100 即基线, 两轴同值)");
@@ -351,7 +358,7 @@ int main() {
               "hid 的 y 轴比例按 spdy 单独缩放 (x 轴不受扰)");
         g_spd_y.store(SPD_BASE);
         own_motion_ledger_set(true);
-        CHECK(&own_motion_ledger() == &g_pad_ledger, "pad 路由 = 摇杆账本");
+        CHECK(own_motion_is_pad() && &own_motion_ledger() == &g_pad_ledger, "pad 路由 = 摇杆账本");
         LedgerPxScale psc = own_motion_scale();
         CHECK(psc.x == pad_s_rp_from_gain(GAIN_PAD_BASE)
               && psc.y == pad_s_rp_from_gain(GAIN_PAD_BASE),

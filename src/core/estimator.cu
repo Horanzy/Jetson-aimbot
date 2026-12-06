@@ -1,10 +1,8 @@
 // ============================================================================
-//  estimator.cu — estimator_step 的实现: 延迟补偿预测 → 清洗创新 → σ 自标定
-//    CUSUM / â 传感器更新 → 滤波位置/速度推进 → TargetState 发布 (无检测帧只
-//    发布 valid=false)。自身运动的三处换算 (预测减法 / 清洗创新 / 自身加速度
-//    活动门) 一律用 **本帧一次快照** 的账本来源与逐轴比例 (io/pad_output.h 的
-//    own_motion_ledger/own_motion_scale, 随输出模式路由) — 命令放大多少, 自身
-//    运动补偿就跟随多少。
+//  estimator.cu — kf_iu 输入不确定度 Kalman 跟踪器实现:
+//    无偏 L_est = 1.0·L 延迟带扫描 → 一阶差分在线噪声地板 R_est →
+//    延迟带输入不确定度注入 var_L → 两帧 ±3σ 截断确认与 v_res 机动判别 →
+//    单帧反向惊讶门 ff_sur → TargetState 发布。
 // ============================================================================
 
 #include "core/estimator.h"
@@ -14,126 +12,255 @@
 #include <mutex>
 
 #include "core/state.h"
-#include "io/pad_output.h"   // own_motion_ledger/own_motion_scale: 账本来源与逐轴比例随输出模式
+#include "io/pad_output.h"
 
-// â = ȳ·β/T² (创新均值自洽反演加速度, 任何帧率下都精确); ȳ 不过白噪声显著性地板
-//   (ACC_SNR·σ_noise·√(ρ/(2−ρ)), σ_noise² = m₂−ȳ² 精确分解) → â = 0 (硬门限)
-static inline float accel_est(float ybar, float m2, float beta, float dt,
-                              float rho, float lim_a) {
-    float sig_n = std::sqrt(std::max(1e-6f, m2 - ybar * ybar));
-    float floor = ACC_SNR * sig_n * std::sqrt(rho / (2.0f - rho));
-    float eff = (std::fabs(ybar) > floor) ? ybar : 0.0f;
-    return std::clamp(eff * beta / (dt * dt), -lim_a, lim_a);
+void kfiu_steady_P(double R, double dt, double out_P[3]) {
+    const double sa2 = (double)KFIU_Q_V * (double)KFIU_Q_V;
+    const double dt2 = dt * dt;
+    const double dt3 = dt2 * dt;
+    const double dt4 = dt2 * dt2;
+    const double q00 = sa2 * dt4 / 4.0;
+    const double q01 = sa2 * dt3 / 2.0;
+    const double q11 = sa2 * dt2;
+    double p00 = R, p01 = 0.0, p11 = q11;
+    for (int i = 0; i < 100; ++i) {
+        const double pp00 = p00 + 2.0 * dt * p01 + dt2 * p11 + q00;
+        const double pp01 = p01 + dt * p11 + q01;
+        const double pp11 = p11 + q11;
+        const double S = pp00 + R;
+        const double k0 = pp00 / S;
+        const double k1 = pp01 / S;
+        p00 = (1.0 - k0) * pp00;
+        p01 = (1.0 - k0) * pp01;
+        p11 = std::max(1e-12, pp11 - k1 * pp01);
+    }
+    out_P[0] = p00;
+    out_P[1] = p01;
+    out_P[2] = p11;
 }
+
+namespace {
+
+inline double pair_axis(const std::pair<double, double>& p, int ax) {
+    return ax == 0 ? p.first : p.second;
+}
+
+void own_motion_band(const CountsHistory& ledger, bool is_pad, double scale_ax,
+                     std::chrono::steady_clock::time_point t_k, double dt,
+                     double l_est, int ax,
+                     double& out_Fa, double& out_BL) {
+    // 估计器侧无偏使用 L_est = 1.0·L, 新息无需额外偏置清洗
+    const auto ta = shift_ms(t_k, -l_est);
+    out_Fa = scale_ax * (pair_axis(ledger.at(ta), ax) - pair_axis(ledger.at(shift_ms(ta, -dt)), ax));
+
+    const double delta = (double)KFIU_BAND_FRAC * l_est;
+    const double lo_off = -l_est - delta;
+    const double hi_off = -l_est + delta;
+    const double step = (hi_off - lo_off) / (double)KFIU_SCAN_STEPS;
+
+    auto cmd_disp = [&](std::chrono::steady_clock::time_point tau) -> double {
+        if (is_pad) {
+            return scale_ax * (pair_axis(ledger.at(tau), ax) - pair_axis(ledger.at(shift_ms(tau, -dt)), ax));
+        }
+        return pair_axis(g_cmd_hist.at(tau), ax) - pair_axis(g_cmd_hist.at(shift_ms(tau, -dt)), ax);
+    };
+
+    double fmin = cmd_disp(ta);
+    double fmax = fmin;
+    for (int j = 0; j <= KFIU_SCAN_STEPS; ++j) {
+        const double off = lo_off + (double)j * step;
+        const double f = cmd_disp(shift_ms(t_k, off));
+        if (f < fmin) fmin = f;
+        if (f > fmax) fmax = f;
+    }
+    out_BL = fmax - fmin;
+}
+
+void reset_filter_state(EstimatorState& st, float best_dx, float best_dy,
+                        const double R_floor[2], double fdt,
+                        bool bump_clear_seq, int8_t clear_sign[2]) {
+    st.e[0] = (double)best_dx;
+    st.e[1] = (double)best_dy;
+    st.v[0] = 0.0;
+    st.v[1] = 0.0;
+    for (int ax = 0; ax < 2; ++ax) {
+        kfiu_steady_P(R_floor[ax], fdt, st.P[ax]);
+        st.R_est[ax] = R_floor[ax];
+        st.d_ema[ax] = std::sqrt(R_floor[ax]) * KFIU_SQRT_4_OVER_PI;
+        st.nu_c_prev[ax] = 0.0;
+        st.have_prev[ax] = false;
+        st.ff_sur[ax] = 1.0;
+        st.z_prev[ax] = 0.0;
+        st.z_meas_prev[ax] = (ax == 0) ? (double)best_dx : (double)best_dy;
+        st.v_res_prev[ax] = 0.0;
+        st.last_bl[ax] = 0.0;
+        if (bump_clear_seq) {
+            ++st.int_clear_seq[ax];
+            clear_sign[ax] = 0;
+        }
+    }
+    st.filt_init = true;
+}
+
+} // namespace
 
 float estimator_step(EstimatorState& st, std::chrono::steady_clock::time_point now,
                      bool found, float best_dx, float best_dy,
-                     float box_w, float box_h, float l_est, float max_v) {
-    float dt=(float)elapsed_ms(now,st.t_prev); st.t_prev=now;
-    dt=std::clamp(dt,1.0f,100.0f);
-    // 本帧的自身运动换算快照: 账本来源 (hid = g_counts / pad = 摇杆账本) 与
-    //   账本→像素 的逐轴比例 (逐轴有效增益) — 与本拍注入同一口径
-    const CountsHistory& ledger=own_motion_ledger();
-    const LedgerPxScale sc=own_motion_scale();
-    const float s_x=sc.x, s_y=sc.y;
+                     float box_w, float box_h, float l_est, float max_v,
+                     int cam_fps) {
+    const double raw_dt = st.filt_init ? elapsed_ms(now, st.t_prev) : (double)KFIU_DT0;
+    const double dt = std::clamp(raw_dt, 1.0, 100.0);
+
+    const CountsHistory& ledger = own_motion_ledger();
+    const LedgerPxScale sc = own_motion_scale();
+    const bool is_pad = own_motion_is_pad();
+    const bool ads = ads_down();
+    const double sc_ax[2] = {(double)sc.x, (double)sc.y};
+    double max_v_ax[2] = {(double)max_v, (double)max_v};
+    if (is_pad) {
+        max_v_ax[0] = std::min((double)max_v, (double)gain_pad_eff(spd_axis(ads, 0)) / 1000.0);
+        max_v_ax[1] = std::min((double)max_v, (double)gain_pad_eff(spd_axis(ads, 1)) / 1000.0);
+    }
+
+    const double R_sens = (double)KFIU_NOISE_STD * (double)KFIU_NOISE_STD;
+    const double R_floor[2] = {
+        is_pad ? R_sens : R_sens + 0.25 * sc_ax[0] * sc_ax[0],
+        is_pad ? R_sens : R_sens + 0.25 * sc_ax[1] * sc_ax[1]
+    };
+    const double fdt = 1000.0 / (double)std::max(1, cam_fps);
+
+    int8_t clear_sign[2] = {0, 0};
 
     if (found) {
-        if (!st.filt_init) { st.fx=best_dx;st.fy=best_dy;st.fvx=0;st.fvy=0;st.filt_init=true;
-                              st.sig2x=st.sig2y=1;st.csx=st.csy=0;
-                              st.sig2rx=st.sig2ry=1;st.ybar_x=st.ybar_y=0;st.ax_e=st.ay_e=0; }
-        else {
-            float Lc=l_est*PRED_L_COMP;
-            auto c0=ledger.at(shift_ms(now,-(double)Lc-dt));
-            auto c1=ledger.at(shift_ms(now,-(double)Lc));
-            float cax=(float)(c1.first-c0.first), cay=(float)(c1.second-c0.second);
-            float px_pred=st.fx+st.fvx*dt-s_x*cax, py_pred=st.fy+st.fvy*dt-s_y*cay;
-            float inx=best_dx-px_pred, iny=best_dy-py_pred;
-            if (std::hypot(inx,iny)>TRACK_JUMP_GATE) { st.fx=best_dx;st.fy=best_dy;st.fvx=0;st.fvy=0;
-                st.csx=st.csy=0;
-                // 跳变 = 目标模型破缺: v̂ 从 0 重建, â 传感器一并清零抑制
-                st.sig2rx=st.sig2ry=1;st.ybar_x=st.ybar_y=0;st.ax_e=st.ay_e=0;
-                st.reb_x=st.reb_y=true;
-                float rb_hold=ACC_RB_HOLD_N*dt
-                    /std::max(1e-6f,std::min(PRED_BETA_MAX,PRED_BETA0*dt/PRED_DT0));
-                st.reb_until_x=st.reb_until_y=shift_ms(now,rb_hold); }
-            else { float rr=dt/PRED_DT0;
-                   float alpha=std::min(PRED_ALPHA_MAX,PRED_ALPHA0*rr);
-                   float beta=std::min(PRED_BETA_MAX,PRED_BETA0*rr);
-                   st.sig2x+=beta*(inx*inx-st.sig2x);
-                   st.sig2y+=beta*(iny*iny-st.sig2y);
-                   // 方向矛盾 CUSUM (σ 自标定): 持续矛盾创新 → 告警后该轴 v̂ 归零重拉
-                   float sx=std::max(std::sqrt(st.sig2x),1e-6f);
-                   float sy=std::max(std::sqrt(st.sig2y),1e-6f);
-                   // â 传感器稳健尺度 (Huber 截断二阶矩): 只喂 â 显著性与重建判定
-                   float srx=std::max(std::sqrt(st.sig2rx),1e-6f);
-                   float sry=std::max(std::sqrt(st.sig2ry),1e-6f);
-                   // 清洗创新: 减掉自身已知的 Lc 过补偿伪迹 (matched 下恰好还原
-                   //   真实目标创新; 失配残留 ∝ Δ·a_own, 瞬态成对, 由活动门吸收)
-                   auto c0n=ledger.at(shift_ms(now,-(double)l_est-dt));
-                   auto c1n=ledger.at(shift_ms(now,-(double)l_est));
-                   float inx_c=inx-s_x*((c1.first-c0.first)-(float)(c1n.first-c0n.first));
-                   float iny_c=iny-s_y*((c1.second-c0.second)-(float)(c1n.second-c0n.second));
-                   float clx=std::clamp(inx_c,-ACC_SIG_CLIP_K*srx,ACC_SIG_CLIP_K*srx);
-                   float cly=std::clamp(iny_c,-ACC_SIG_CLIP_K*sry,ACC_SIG_CLIP_K*sry);
-                   st.sig2rx+=beta*(clx*clx-st.sig2rx);
-                   st.sig2ry+=beta*(cly*cly-st.sig2ry);
-                   // 自身加速度活动门: 失配伪创新 ∝ a_own·Δ 与真签名 (∝a_t·T²/β)
-                   //   物理可分 — 自身剧烈加减速期间 â 不采信
-                   float w_own=std::max(1.0f,l_est);
-                   auto s0=ledger.at(now);
-                   auto s1=ledger.at(shift_ms(now,-(double)w_own));
-                   auto s2=ledger.at(shift_ms(now,-(double)dt));
-                   auto s3=ledger.at(shift_ms(now,-(double)dt-(double)w_own));
-                   float th_a=max_v/(ACC_OW_ACTIV_K*std::max(1.0f,l_est));
-                   float aown_x=(s_x*((float)(s0.first-s1.first)
-                                     -(float)(s2.first-s3.first))/w_own)/dt;
-                   float aown_y=(s_y*((float)(s0.second-s1.second)
-                                     -(float)(s2.second-s3.second))/w_own)/dt;
-                   float tx=aown_x/th_a, ty=aown_y/th_a;
-                   float gx_own=1.0f/(1.0f+tx*tx*tx*tx*tx*tx);
-                   float gy_own=1.0f/(1.0f+ty*ty*ty*ty*ty*ty);
-                   // 重建旗标解除 = 时间常数下限 + 创新回典型水平
-                   if (st.reb_x && now>=st.reb_until_x && std::fabs(inx)<=ACC_SIG_CLIP_K*srx)
-                       st.reb_x=false;
-                   if (st.reb_y && now>=st.reb_until_y && std::fabs(iny)<=ACC_SIG_CLIP_K*sry)
-                       st.reb_y=false;
-                   // 创新均值 EMA ȳ — 无新鲜证据 → 以自然速率向零衰减;
-                   //   有证据 → 按 (自身活动门 × CUSUM 矛盾门) 缩放进入
-                   float rho=1.0f-std::exp(-dt/(ACC_TAU_L*std::max(1.0f,l_est)));
-                   if (st.reb_x) st.ybar_x-=rho*st.ybar_x;
-                   else { float g=gx_own*(1.0f-std::min(1.0f,st.csx/CUSUM_H));
-                          st.ybar_x+=rho*(g*clx-st.ybar_x); }
-                   if (st.reb_y) st.ybar_y-=rho*st.ybar_y;
-                   else { float g=gy_own*(1.0f-std::min(1.0f,st.csy/CUSUM_H));
-                          st.ybar_y+=rho*(g*cly-st.ybar_y); }
-                   float accx=(st.fvx>0)?-inx/sx:(st.fvx<0)?inx/sx:-CUSUM_K;
-                   float accy=(st.fvy>0)?-iny/sy:(st.fvy<0)?iny/sy:-CUSUM_K;
-                   st.csx=std::max(0.0f,st.csx+std::min(std::max(accx,0.0f),CUSUM_C)-CUSUM_K);
-                   st.csy=std::max(0.0f,st.csy+std::min(std::max(accy,0.0f),CUSUM_C)-CUSUM_K);
-                   if (st.csx>=CUSUM_H && st.fvx!=0) { st.fvx=0; st.csx=0;
-                       st.reb_x=true; st.reb_until_x=shift_ms(now,ACC_RB_HOLD_N*dt/beta); }
-                   if (st.csy>=CUSUM_H && st.fvy!=0) { st.fvy=0; st.csy=0;
-                       st.reb_y=true; st.reb_until_y=shift_ms(now,ACC_RB_HOLD_N*dt/beta); }
-                   st.fx=px_pred+alpha*inx; st.fy=py_pred+alpha*iny;
-                   st.fvx+=(beta/dt)*inx; st.fvy+=(beta/dt)*iny;
-                   float lim_a=max_v/(ACC_TAU_L*std::max(1.0f,l_est));
-                   st.ax_e=accel_est(st.ybar_x,st.sig2rx,beta,dt,rho,lim_a);
-                   st.ay_e=accel_est(st.ybar_y,st.sig2ry,beta,dt,rho,lim_a);
-                   if (st.reb_x) st.ax_e=0;
-                   if (st.reb_y) st.ay_e=0;
-                   st.last_dt=dt; st.last_alpha=alpha; st.last_beta=beta; }
+        st.t_prev = now;
+        const bool stale_relock = st.filt_init && raw_dt >= (double)TARGET_STALE_MS;
+        if (!st.filt_init || stale_relock) {
+            reset_filter_state(st, best_dx, best_dy, R_floor, fdt, stale_relock, clear_sign);
+        } else {
+            const double zs[2] = {(double)best_dx, (double)best_dy};
+            double Fas[2] = {0.0, 0.0}, BLs[2] = {0.0, 0.0}, nus[2] = {0.0, 0.0};
+            const double l_safe = std::max(1.0, (double)l_est);
+            for (int ax = 0; ax < 2; ++ax) {
+                own_motion_band(ledger, is_pad, sc_ax[ax], now, dt, l_safe, ax,
+                                Fas[ax], BLs[ax]);
+                nus[ax] = zs[ax] - (st.e[ax] + st.v[ax] * dt - Fas[ax]);
+            }
+
+            if (std::hypot(nus[0], nus[1]) > (double)TRACK_JUMP_GATE) {
+                reset_filter_state(st, best_dx, best_dy, R_floor, fdt, true, clear_sign);
+            } else {
+                const double r_ema = 1.0 - std::exp(-dt / (double)KFIU_R_EMA_TAU);
+                const double sa2 = (double)KFIU_Q_V * (double)KFIU_Q_V;
+                const double dt2 = dt * dt;
+                const double dt3 = dt2 * dt;
+                const double dt4 = dt2 * dt2;
+                const double q00 = sa2 * dt4 / 4.0;
+                const double q01 = sa2 * dt3 / 2.0;
+                const double q11 = sa2 * dt2;
+
+                for (int ax = 0; ax < 2; ++ax) {
+                    const double p00 = st.P[ax][0];
+                    const double p01 = st.P[ax][1];
+                    const double p11 = st.P[ax][2];
+                    const double nu = nus[ax];
+                    const double bl = BLs[ax];
+                    st.last_bl[ax] = bl;
+
+                    const double var_L = (double)KFIU_U_SCALE * bl * bl;
+                    const double pp00_clean = p00 + 2.0 * dt * p01 + dt2 * p11 + q00;
+                    const double nu_c = nu;
+
+                    if (st.have_prev[ax] && bl <= 0.5 * max_v_ax[ax] * dt) {
+                        const double d_abs = std::fabs(nu_c - st.nu_c_prev[ax]);
+                        st.d_ema[ax] += r_ema * (std::min(d_abs, 3.0 * st.d_ema[ax]) - st.d_ema[ax]);
+                        const double ratio = st.d_ema[ax] / KFIU_SQRT_4_OVER_PI;
+                        const double r_raw = ratio * ratio - pp00_clean - var_L;
+                        if (r_raw <= (double)KFIU_R_DEAD_MULT * R_sens) {
+                            st.R_est[ax] = R_floor[ax];
+                        } else {
+                            st.R_est[ax] = std::min((double)KFIU_R_MAX, std::max(R_floor[ax], r_raw));
+                        }
+                    }
+                    st.nu_c_prev[ax] = nu_c;
+                    st.have_prev[ax] = true;
+
+                    const double R = st.R_est[ax];
+                    double pp00 = pp00_clean + var_L;
+                    double pp01 = p01 + dt * p11 + q01;
+                    double pp11 = p11 + q11;
+                    double S = pp00 + R;
+                    const double sig_s = std::sqrt(std::max(S, 1e-6));
+                    const double z_norm = nu / sig_s;
+                    const double z_cap = std::sqrt((double)KFIU_NIS_THR);
+                    const double zc = std::clamp(z_norm, -z_cap, z_cap);
+
+                    if (nu * st.v[ax] < 0.0 && std::fabs(z_norm) > (double)KFIU_SUR_SIGMA) {
+                        st.ff_sur[ax] = 1.0 / (1.0 + (std::fabs(z_norm) - (double)KFIU_SUR_SIGMA));
+                    } else {
+                        st.ff_sur[ax] = 1.0;
+                    }
+
+                    const double v_res = ((zs[ax] - st.z_meas_prev[ax]) + Fas[ax]) / dt - st.v[ax];
+                    bool maneuver = false;
+                    const double z_sum = zc + st.z_prev[ax];
+                    const bool two_frame = (zc * st.z_prev[ax] > 0.0) &&
+                                           (0.5 * z_sum * z_sum > (double)KFIU_NIS_THR);
+                    if (two_frame) {
+                        maneuver = true;
+                        const double v_eff = (v_res * nu > 0.0 && st.v_res_prev[ax] * nu > 0.0)
+                                                 ? std::min(std::fabs(v_res), std::fabs(st.v_res_prev[ax]))
+                                                 : 0.0;
+                        const double ex_v = v_eff * v_eff;
+                        const double dv = (pp11 < 1.0) ? std::min(1.0 - pp11, ex_v) : 0.0;
+                        pp11 += dv;
+                        pp01 += dt * dv;
+                        pp00 += std::max(dt2 * dv, std::max(0.0, nu * nu - S));
+                        S = pp00 + R;
+                        if (dv > 0.0) {
+                            ++st.int_clear_seq[ax];
+                            clear_sign[ax] = (nu > 0.0) ? 1 : (nu < 0.0) ? -1 : 0;
+                        }
+                    }
+
+                    const double k0 = pp00 / S;
+                    const double k1 = pp01 / S;
+                    const double a0 = 1.0 - k0;
+                    st.P[ax][0] = a0 * pp00;
+                    st.P[ax][1] = a0 * pp01;
+                    st.P[ax][2] = std::max(1e-12, pp11 - k1 * pp01);
+                    const double ep = st.e[ax] + st.v[ax] * dt - Fas[ax];
+                    st.e[ax] = ep + k0 * nu;
+                    st.v[ax] = std::clamp(st.v[ax] + k1 * nu, -max_v_ax[ax], max_v_ax[ax]);
+                    st.z_meas_prev[ax] = zs[ax];
+                    st.v_res_prev[ax] = v_res;
+                    st.z_prev[ax] = maneuver ? 0.0 : zc;
+                }
+            }
         }
-        { std::lock_guard<std::mutex> lk(g_target.mtx);
-          g_target.px=st.fx;g_target.py=st.fy;g_target.vx=st.fvx;g_target.vy=st.fvy;
-          g_target.ax_e=st.ax_e;g_target.ay_e=st.ay_e;
-          g_target.last_dt=st.last_dt;g_target.last_alpha=st.last_alpha;
-          g_target.last_beta=st.last_beta;
-          g_target.cs=std::max(st.csx,st.csy)/CUSUM_H;
-          g_target.bw=box_w; g_target.bh=box_h;   // 检测框尺寸 (控制拍按 smooth% 导瞄准框)
-          g_target.l_est_ms=l_est;
-          g_target.t_pub=now;g_target.valid=true; }
+
+        {
+            std::lock_guard<std::mutex> lk(g_target.mtx);
+            g_target.px = (float)st.e[0];
+            g_target.py = (float)st.e[1];
+            g_target.vx = (float)st.v[0];
+            g_target.vy = (float)st.v[1];
+            g_target.ff_sur[0] = (float)st.ff_sur[0];
+            g_target.ff_sur[1] = (float)st.ff_sur[1];
+            for (int ax = 0; ax < 2; ++ax) {
+                if (st.int_clear_seq[ax] != g_target.int_clear_seq[ax]) {
+                    g_target.int_clear_seq[ax] = st.int_clear_seq[ax];
+                    g_target.int_clear_sign[ax] = clear_sign[ax];
+                }
+            }
+            g_target.bw = box_w;
+            g_target.bh = box_h;
+            g_target.l_est_ms = l_est;
+            g_target.t_pub = now;
+            g_target.valid = true;
+        }
     } else {
-        std::lock_guard<std::mutex> lk(g_target.mtx); g_target.valid=false;
+        std::lock_guard<std::mutex> lk(g_target.mtx);
+        g_target.valid = false;
     }
-    return dt;
+    return (float)dt;
 }

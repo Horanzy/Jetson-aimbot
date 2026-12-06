@@ -22,6 +22,7 @@ std::atomic<float> g_pad_trig_thr{PAD_TRIG_THR_PCT};
 namespace { bool ledger_pad = false; }
 
 void own_motion_ledger_set(bool pad) { ledger_pad = pad; }
+bool own_motion_is_pad() { return ledger_pad; }
 const CountsHistory& own_motion_ledger() { return ledger_pad ? g_pad_ledger : g_counts; }
 
 LedgerPxScale own_motion_scale() {

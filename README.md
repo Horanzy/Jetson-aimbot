@@ -10,7 +10,7 @@ Three output modes (`-M`, mutually exclusive): **hid** — the mouse path above;
 Capture source (one of):
   UVC card 1080p NV12        → GStreamer nvvidconv ─┐
   FT601 custom 640×640 YUV42210 (packed, 10-bit)  ─┴→ BGR → CUDA preprocess → TensorRT YOLO
-→ alpha-beta tracking → control law (pole-placement PI + type-2 velocity feedforward)
+→ kf_iu input-uncertainty Kalman tracking → control law (ballistic-Smith pole-placement PI + type-2 velocity feedforward)
 → merged with the real mouse (hid) / with the physical gamepad's right stick (pad, p5g)
 → USB raw_gadget userspace device: generic HID mouse, wired Xbox 360 pad, or P5 General pad
   (p5g additionally signs every report through the real dongle on a host port)
@@ -29,7 +29,7 @@ Aim at a static background with texture, take both hands off the controls and ho
 
 ## Control law
 
-The single binary `bin/aimbot` runs **ff_pi_acc**: pole-placement PI + type-2 velocity feedforward with direction-contradiction CUSUM velocity reset and an innovation-mean acceleration channel, plus optional training-data collection (`-o`, otherwise pure aimbot). The law was selected and tuned in `arena/`, a neutral pure-Python plant+sensor simulator that also hosts the alternative laws (ballistic, sliding, MPC, …) kept as Pareto points in speed/robustness. `AGENTS.md` is the full design document; `arena/AUTHORING.md` is the law-author guide.
+The single binary `bin/aimbot` runs **kf_iu**: a delay-band input-uncertainty Kalman tracker (with two-frame `±3σ` clamped maneuver confirmation, `dt`-invariant `v_res` discrimination, online first-order-difference noise floor `R_est`, and single-frame reverse surprise gate) paired with a ballistic-Smith pole-placement PI + type-2 velocity feedforward controller, plus optional training-data collection (`-o`, otherwise pure aimbot). The law was selected and tuned in `arena/`, a neutral pure-Python plant+sensor simulator that also hosts the alternative laws (`ff_pi_acc`, `ballistic`, `sliding`, `mpc`, …) kept as Pareto points in speed/robustness. `AGENTS.md` is the full design document; `arena/AUTHORING.md` is the law-author guide.
 
 ## Repository layout
 
@@ -112,7 +112,7 @@ The binary opens a **localhost-only** UDP channel (`127.0.0.1:47700`, datagrams 
 `cap_det` `cap_auto` — are clamped by the firmware as well, so the sender is never trusted;
 `padcalib=1`
 requests one calibration round (consumed once; a request arriving mid-run is logged and dropped,
-never re-entrant). Structural constants (PM/ζ/FF gain/CUSUM thresholds) are compile-time and
+never re-entrant). Structural constants (`KFIU_*` — PM/ζ/band width/maneuver & surprise thresholds) are compile-time and
 deliberately absent from the wire. Every applied key is echoed as a `[热参] …` log line; the full
 table with clamps is in `webui/README.md`.
 
@@ -163,6 +163,6 @@ Requires JetPack with TensorRT 10, CUDA, OpenCV 4, GStreamer, the kernel's `raw_
 python3 -m venv .venv
 .venv/Scripts/python.exe -m pip install -r requirements.txt   # Windows dev machine
 .venv/Scripts/python.exe -m arena.selftest                    # validate the simulator
-.venv/Scripts/python.exe -m arena.eval ff_pi_acc              # standard test suite for the main law
+.venv/Scripts/python.exe -m arena.eval kf_iu                  # standard test suite for the main law
 .venv/Scripts/python.exe -m arena.integrate                   # all-law leaderboard + robustness sweeps
 ```

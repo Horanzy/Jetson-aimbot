@@ -157,10 +157,9 @@ inline double elapsed_ms(
 // ---- 目标状态 ----
 struct TargetState {
     float px = 0, py = 0, vx = 0, vy = 0;
-    float ax_e = 0, ay_e = 0;                    // â 加速度估计 (px/ms², 0=未通过显著性/重建/门控)
-    float last_dt = PRED_DT0;                    // 最近一帧的滤波增益 (供 â 反演与 ε 修正; 初值 = 参考帧周期)
-    float last_alpha = PRED_ALPHA0, last_beta = PRED_BETA0;
-    float cs = 0;                                // CUSUM 告警电平 (σ 倍数归一, 信任度来源)
+    float ff_sur[2] = {1.0f, 1.0f};              // 单帧反向惊讶门缩放 [0..1]
+    uint32_t int_clear_seq[2] = {0, 0};          // 机动确认跨线程清反向积分序列号
+    int8_t int_clear_sign[2] = {0, 0};           //   新息方向符号 (+1/-1/0=无条件清)
     bool  valid = false;
     std::chrono::steady_clock::time_point t_pub;
     float l_est_ms = L_INIT_MS;                  // 标定量: 环路延迟 (ms), 唯一被回写的量
@@ -168,6 +167,17 @@ struct TargetState {
     //   (hy = smooth·bh/200, hx = smooth·bw/400)。采集线程逐帧写; 目标越远框越小。
     float bw = 0, bh = 0;
     std::mutex mtx;
+    void reset() {
+        std::lock_guard<std::mutex> lk(mtx);
+        px = py = vx = vy = 0.0f;
+        ff_sur[0] = ff_sur[1] = 1.0f;
+        int_clear_seq[0] = int_clear_seq[1] = 0;
+        int_clear_sign[0] = int_clear_sign[1] = 0;
+        valid = false;
+        t_pub = std::chrono::steady_clock::time_point{};
+        l_est_ms = L_INIT_MS;
+        bw = bh = 0.0f;
+    }
 };
 extern TargetState g_target;
 
@@ -212,6 +222,39 @@ private:
     long long cum_x = 0, cum_y = 0;
 };
 extern CountsHistory g_counts;
+
+// ---- 连续未量化屏移历史 (px, 供 hid 模式延迟带 B_L 扫描消除整数量化阶梯伪影) ----
+class CmdHistory {
+public:
+    struct Sample { std::chrono::steady_clock::time_point t; double cx, cy; };
+    void add(std::chrono::steady_clock::time_point t, double dx_px, double dy_px) {
+        std::lock_guard<std::mutex> lk(mtx);
+        cum_x += dx_px; cum_y += dy_px;
+        buf.push_back({t, cum_x, cum_y});
+        while (buf.size() > COUNTS_HIST_TICKS) buf.pop_front();
+    }
+    std::pair<double, double> at(std::chrono::steady_clock::time_point t) const {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (buf.empty()) return {0.0, 0.0};
+        if (t <= buf.front().t) return {buf.front().cx, buf.front().cy};
+        if (t >= buf.back().t)  return {buf.back().cx,  buf.back().cy};
+        size_t lo = 0, hi = buf.size() - 1;
+        while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (buf[m].t <= t) lo = m; else hi = m; }
+        const Sample& a = buf[lo], & b = buf[hi];
+        const double span = elapsed_ms(b.t, a.t);
+        const double f = span > 0.0 ? elapsed_ms(t, a.t) / span : 0.0;
+        return {a.cx + (b.cx - a.cx) * f, a.cy + (b.cy - a.cy) * f};
+    }
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx);
+        buf.clear(); cum_x = 0.0; cum_y = 0.0;
+    }
+private:
+    mutable std::mutex mtx;
+    std::deque<Sample> buf;
+    double cum_x = 0.0, cum_y = 0.0;
+};
+extern CmdHistory g_cmd_hist;
 
 struct MouseState {
     int32_t rel_x=0, rel_y=0, rel_wheel=0, rel_hwheel=0;

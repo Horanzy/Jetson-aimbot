@@ -369,10 +369,10 @@ void ai_thread(std::string model_path, int target_cls,
             // 自身运动换算的账本来源与逐轴比例在 estimator_step 内部按输出模式取
             //   (一次快照, 见 core/estimator.cu); 以 t_infer_done 与总延迟 L_total 入账
             dt=estimator_step(est,t_infer_done,found,best_dx,best_dy,
-                              best_bw,best_bh,l_total,max_v);
+                              best_bw,best_bh,l_total,max_v,cam_fps);
         } else {
             now=std::chrono::steady_clock::now();
-            dt=estimator_step(est,t_frame,false,0,0,0,0,l_est,max_v);
+            dt=estimator_step(est,t_frame,false,0,0,0,0,l_est,max_v,cam_fps);
         }
 
         if (cal_collecting) {

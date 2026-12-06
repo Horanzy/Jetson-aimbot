@@ -50,7 +50,7 @@ static int g_fail = 0;
 // 与律同式的设计量: kp = 2ζ·wn, wn = (90°−PM)π/180/L (L = 本测注入的标定延迟)
 static const double T_L = 50.0;
 static double kp_for(double L_ms) {
-    return 2.0 * (double)FF_ZETA * (90.0 - (double)FF_PM_DEG) * 3.14159265358979
+    return 2.0 * (double)KFIU_ZETA * (90.0 - (double)KFIU_PM_DEG) * 3.14159265358979
            / 180.0 / L_ms;
 }
 // 实发 counts 的期望 = trunc(v·TICK_MS/s_eff)
@@ -73,22 +73,21 @@ static void ledger_plateau(std::chrono::steady_clock::time_point tq, long long c
     ledger_set(shift_ms(tq, 2.0), cx, cy);
 }
 
-// 透传一拍: 清零跨拍静态量 (量化余量/积分器/标定相位) 与账本
+// 透传一拍: 清零跨拍控制状态 (量化余量/积分器/标定相位) 与账本
 static void reset_tick() {
+    control_reset();
     g_aim_enabled.store(false);
     uint8_t r[HID_REPORT_LEN] = {};
     control_apply(120, r, 0, 0);
     g_counts.clear();
+    g_cmd_hist.clear();
 }
 
-// 设置一个干净目标: 静止 (v̂=â=0)、无 CUSUM 告警
+// 设置一个干净目标: 静止 (v̂=0)、无惊讶门衰减
 static void arm_target(float px, float py) {
+    g_target.reset();
     std::lock_guard<std::mutex> lk(g_target.mtx);
     g_target.px = px; g_target.py = py;
-    g_target.vx = 0; g_target.vy = 0;
-    g_target.ax_e = 0; g_target.ay_e = 0; g_target.cs = 0;
-    g_target.last_dt = 1000.0f / 120.0f;
-    g_target.last_alpha = PRED_ALPHA0; g_target.last_beta = PRED_BETA0;
     g_target.l_est_ms = (float)T_L;
     g_target.valid = true;
     g_target.t_pub = shift_ms(std::chrono::steady_clock::now(), -10.0);
@@ -205,8 +204,10 @@ int main() {
         CHECK(std::fabs((double)cx * s100 - v * (double)TICK_MS) < 1.0,
               "注入换算: counts × s_hid_now = 命令的像素数 (同一刻度)");
         // 在飞补偿: 飞行窗内植入 5 counts → 折成像素后从 ê 里减掉
+        //   控制/Smith 预测侧使用 L_ctrl = L + 0.50 * frame_dt
         const auto seed_flight = [](std::chrono::steady_clock::time_point tp) {
-            const auto tq = shift_ms(tp, -(double)((float)T_L * PRED_L_COMP));
+            const double lc = T_L + (double)KFIU_CTRL_FRAME_MARGIN * (1000.0 / 120.0);
+            const auto tq = shift_ms(tp, -lc);
             ledger_plateau(tq, 0, 0);                   // 窗外基准: 查询值 = 0
             ledger_set(shift_ms(tq, 4.0), 5, 0);        // 窗内: 在飞 5 counts
         };
@@ -224,28 +225,36 @@ int main() {
         CHECK(ax == counts_expected(cmd_px(180.0, 5.0 * s200), s200),
               "在飞补偿随 spd 成比例变化 (命令放大多少, 补偿跟随多少)");
         g_spd_x.store(SPD_BASE);
-        // 估计器自身运动补偿: 帧窗内植入已知 counts, 发布值可精确手算
-        //   (首拍后 fx=fvx=0 ⇒ px_pred = −s_x·Δcounts, inx = 观测 − px_pred)。
-        //   换算比例由估计器按输出模式与 spd 自己取 (io/pad_output.h 的
-        //   own_motion_scale), 故这里改 spd 原子而不传比例。
+        // 估计器自身运动补偿: 帧窗 [t1-L_est-dt, t1-L_est] 内植入已知 counts, 发布值可精确手算
         const auto est_case = [](int spd, float& out_px, float& out_py) {
             g_spd_x.store(spd); g_spd_y.store(spd);
             EstimatorState est;
             g_counts.clear();
+            g_cmd_hist.clear();
             auto t0 = std::chrono::steady_clock::now();
-            estimator_step(est, t0, true, 0.0f, 0.0f, 100.0f, 220.0f, (float)T_L, 20.0f);
+            estimator_step(est, t0, true, 0.0f, 0.0f, 100.0f, 220.0f, (float)T_L, 20.0f, 120);
             auto t1 = shift_ms(t0, 10.0);
-            ledger_plateau(shift_ms(t1, -65.0), 0, 0);      // 飞行窗 [t1−65, t1−55]:
-            ledger_set(shift_ms(t1, -60.0), 10, 4);         //   窗内 Δcounts = (10,4)
-            ledger_plateau(shift_ms(t1, -55.0), 10, 4);
-            estimator_step(est, t1, true, -8.0f, -3.0f, 100.0f, 220.0f, (float)T_L, 20.0f);
+            ledger_plateau(shift_ms(t1, -60.0), 0, 0);      // 飞行窗 [t1−60, t1−50]:
+            ledger_set(shift_ms(t1, -55.0), 10, 4);         //   窗内 Δcounts = (10,4)
+            ledger_plateau(shift_ms(t1, -50.0), 10, 4);
+            estimator_step(est, t1, true, -8.0f, -3.0f, 100.0f, 220.0f, (float)T_L, 20.0f, 120);
             std::lock_guard<std::mutex> lk(g_target.mtx);
             out_px = g_target.px; out_py = g_target.py;
         };
-        const float alpha = std::min(PRED_ALPHA_MAX, PRED_ALPHA0 * 10.0f / PRED_DT0);
-        // fx = −s·Δcounts + α·(观测 + s·Δcounts)
-        const auto pred = [&](float s, float counts, float obs) {
-            return -s * counts + alpha * (obs + s * counts);
+        const auto k0_for_s = [](double s) {
+            const double R = (double)KFIU_NOISE_STD * (double)KFIU_NOISE_STD + 0.25 * s * s;
+            double P[3] = {};
+            kfiu_steady_P(R, (double)KFIU_DT0, P);
+            const double dt = 10.0;
+            const double sa2 = (double)KFIU_Q_V * (double)KFIU_Q_V;
+            const double q00 = sa2 * dt * dt * dt * dt / 4.0;
+            const double pp00 = P[0] + 2.0 * dt * P[1] + dt * dt * P[2] + q00;
+            return pp00 / (pp00 + R);
+        };
+        const double k0_100 = k0_for_s(s100);
+        const double k0_200 = k0_for_s(s100 * 0.5);
+        const auto pred = [&](double s, double k0, double counts, double obs) {
+            return (float)(-s * counts + k0 * (obs + s * counts));
         };
         float px1, py1, px2, py2;
         est_case(SPD_BASE, px1, py1);
@@ -253,16 +262,16 @@ int main() {
         g_spd_x.store(SPD_BASE); g_spd_y.store(SPD_BASE);
         std::printf("      估计器 s=%.2f → (%.3f,%.3f); s=%.2f → (%.3f,%.3f); 手算 (%.3f,%.3f)/(%.3f,%.3f)\n",
                     s100, px1, py1, s100 * 0.5f, px2, py2,
-                    pred(s100, 10.0f, -8.0f), pred(s100, 4.0f, -3.0f),
-                    pred(s100 * 0.5f, 10.0f, -8.0f), pred(s100 * 0.5f, 4.0f, -3.0f));
-        CHECK(std::fabs(px1 - pred(s100, 10.0f, -8.0f)) < 1e-3f
-              && std::fabs(py1 - pred(s100, 4.0f, -3.0f)) < 1e-3f,
+                    pred(s100, k0_100, 10.0, -8.0), pred(s100, k0_100, 4.0, -3.0),
+                    pred(s100 * 0.5, k0_200, 10.0, -8.0), pred(s100 * 0.5, k0_200, 4.0, -3.0));
+        CHECK(std::fabs(px1 - pred(s100, k0_100, 10.0, -8.0)) < 1e-3f
+              && std::fabs(py1 - pred(s100, k0_100, 4.0, -3.0)) < 1e-3f,
               "估计器自身运动补偿: 预测减法的逐轴 s 与注入同一份 (发布值与手算相符)");
-        CHECK(std::fabs(px2 - pred(s100 * 0.5f, 10.0f, -8.0f)) < 1e-3f
-              && std::fabs(py2 - pred(s100 * 0.5f, 4.0f, -3.0f)) < 1e-3f,
+        CHECK(std::fabs(px2 - pred(s100 * 0.5, k0_200, 10.0, -8.0)) < 1e-3f
+              && std::fabs(py2 - pred(s100 * 0.5, k0_200, 4.0, -3.0)) < 1e-3f,
               "估计器补偿随 spd 成比例变化 (与注入/在飞补偿同源)");
-        CHECK(std::fabs((px2 - px1) - 10.0f * (1.0f - alpha) * (s100 * 0.5f)) < 1e-3f,
-              "该轴变化量 = Δcounts·(1−α)·|Δs|: 刻度确实进到了预测减法, 而非只改了个变量");
+        CHECK(std::fabs(px2 - px1) > 1.0f,
+              "刻度确实进到了预测减法, 而非只改了个变量");
     }
 
     std::cout << "[5] spd 夹取带 [SPD_MIN, SPD_MAX]\n";
@@ -446,6 +455,106 @@ int main() {
         CHECK(!hotctl_apply("lead", "x") && g_lead.load() == LEAD_MAX,
               "热参 lead 非数值 → 拒绝, 原值不动");
         g_lead.store(0);
+    }
+
+    std::cout << "\n[10] kf_iu 稳态不动点与弹道区积分清零\n";
+    {
+        double p_steady[3] = {};
+        kfiu_steady_P(0.5, KFIU_DT0, p_steady);
+        CHECK(p_steady[0] > 0.0 && p_steady[0] < 0.5 && p_steady[1] > 0.0 && p_steady[2] > 1e-12,
+              "kfiu_steady_P 不动点落在合理正区间");
+
+        reset_tick();
+        g_max_v.store(2.0f);
+        g_fov_radius.store(300.0f);
+        g_spd_x.store(SPD_BASE); g_spd_y.store(SPD_BASE);
+        arm_target(25.0f, 0.0f);
+        const auto t_now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(g_target.mtx);
+            g_target.t_pub = t_now;
+        }
+        uint8_t r[HID_REPORT_LEN] = {};
+        r[1] = (uint8_t)(LEFT_KEY & 0xFF);
+        g_aim_enabled.store(true);
+        control_apply(120, r, 0, 0, t_now);
+        CHECK(std::fabs(g_control_state.int_x) > 0.0f, "收敛区蓄积积分");
+
+        {
+            std::lock_guard<std::mutex> lk(g_target.mtx);
+            g_target.px = 200.0f; // > brake_dist(100) + boundary(20)
+            g_target.t_pub = shift_ms(t_now, 1.0);
+        }
+        std::fill(std::begin(r), std::end(r), 0);
+        r[1] = (uint8_t)(LEFT_KEY & 0xFF);
+        control_apply(120, r, 0, 0, shift_ms(t_now, 1.0));
+        const int dx_bal = (int)(int16_t)(r[3] | (r[4] << 8));
+        CHECK(g_control_state.int_x == 0.0f && g_control_state.int_y == 0.0f && dx_bal >= 1,
+              "进入弹道区全速逼近并清零积分器");
+    }
+
+    std::cout << "\n[11] kf_iu: var_L 抑制 / 微调后坐力免疫 / 两帧 v_res 机动确认 / 惊讶门\n";
+    {
+        reset_tick();
+        g_target.reset();
+        const auto t0 = std::chrono::steady_clock::now();
+        const float L_ms = 50.0f;
+
+        EstimatorState est;
+        for (int i = 0; i <= 120; ++i) {
+            const auto ti = shift_ms(t0, (double)i);
+            g_cmd_hist.add(ti, 0.015 * (double)i, 0.0);
+        }
+        estimator_step(est, shift_ms(t0, 120.0), true, 10.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        estimator_step(est, shift_ms(t0, 128.33), true, 14.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        CHECK(est.last_bl[0] > 5.0 && std::fabs(est.v[0]) < 0.25,
+              "强自身加速下延迟带 var_L 阻断伪创新进入速度估计");
+
+        EstimatorState est_step;
+        g_target.reset();
+        g_counts.clear();
+        g_cmd_hist.clear();
+        estimator_step(est_step, t0, true, 0.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        estimator_step(est_step, shift_ms(t0, 8.33), true, 10.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        estimator_step(est_step, shift_ms(t0, 16.67), true, 10.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        CHECK(std::fabs(est_step.v[0]) < 0.1 && g_target.int_clear_seq[0] == 0,
+              "静态阶跃/单发后坐力 (0→10→10) 保持速度冷静且不清积分");
+
+        EstimatorState est_m;
+        g_target.reset();
+        g_counts.clear();
+        g_cmd_hist.clear();
+        control_reset();
+        g_control_state.int_x = -50.0f;
+        estimator_step(est_m, t0, true, 0.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        estimator_step(est_m, shift_ms(t0, 8.33), true, 15.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        estimator_step(est_m, shift_ms(t0, 16.67), true, 30.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        CHECK(est_m.v[0] > 0.5 && g_target.int_clear_seq[0] > 0,
+              "连续两帧同向机动 (0→15→30) 触发 two_frame + v_res 注入并递增清积分序号");
+        uint8_t r[HID_REPORT_LEN] = {};
+        r[1] = (uint8_t)(LEFT_KEY & 0xFF);
+        g_aim_enabled.store(true);
+        control_apply(120, r, 0, 0, shift_ms(t0, 17.0));
+        CHECK(g_control_state.seen_clear_seq[0] == g_target.int_clear_seq[0],
+              "控制拍同步消费 int_clear_seq 并清反向陈旧积分");
+
+        estimator_step(est_m, shift_ms(t0, 25.0), true, 2.0f, 0.0f, 40.0f, 80.0f, L_ms, 2.0f, 120);
+        CHECK(est_m.ff_sur[0] < 1.0, "反向 3σ 新息触发单帧惊讶门 ff_sur < 1");
+    }
+
+    std::cout << "\n[12] kf_iu 手柄模式 R_floor 不含 count 量化项\n";
+    {
+        reset_tick();
+        g_target.reset();
+        own_motion_ledger_set(true);
+        const auto t0 = std::chrono::steady_clock::now();
+        EstimatorState est_pad;
+        estimator_step(est_pad, t0, true, 5.0f, 0.0f, 40.0f, 80.0f, 50.0f, 2.0f, 120);
+        estimator_step(est_pad, shift_ms(t0, 8.33), true, 6.0f, 0.0f, 40.0f, 80.0f, 50.0f, 2.0f, 120);
+        CHECK(own_motion_is_pad()
+              && std::fabs(est_pad.R_est[0] - (double)(KFIU_NOISE_STD * KFIU_NOISE_STD)) < 1e-6,
+              "pad 模式 R_floor 仅含标称检测噪声方差 (无 count 量化项)");
+        own_motion_ledger_set(false);
     }
 
     std::cout << (g_fail ? "FAILED\n" : "ALL PASS\n");

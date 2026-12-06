@@ -28,6 +28,7 @@ try:
 except ImportError as _e:
     print(f"[arena.laws] 跳过 mpc_osc (需要 numpy/scipy): {_e}", file=_sys.stderr)
 from arena.laws import pi_guard    # noqa: F401
+from arena.laws import kf_iu       # noqa: F401
 
 # WIP 实验 law (调试用临时副本): 自动导入 _wip_*.py, 让并行实验不必碰这个
 # 共享文件。单个文件坏了只跳过自身 (stderr 提示), 不拖垮其它 law 的评测。

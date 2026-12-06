@@ -66,6 +66,7 @@ extern CountsHistory g_pad_ledger;
 //   与控制律 (在飞补偿) 共用这一个来源选择, 两账本同为 CountsHistory。模式由 main
 //   启动时设定 (三套输出单次运行只居其一), 缺省 hid。
 void own_motion_ledger_set(bool pad);
+bool own_motion_is_pad();
 const CountsHistory& own_motion_ledger();
 
 // 账本 → 像素 的逐轴比例 (自身运动补偿的唯一换算来源; 消费端数学在 hid 与手柄两种

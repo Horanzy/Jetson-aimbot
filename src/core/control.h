@@ -1,50 +1,43 @@
 // ============================================================================
-//  control.h — ff_pi_acc 控制律的常数区 (结构参数, 编译期; 律内无手调增益 — 人手输入
-//    只有 core/state.h 的速度刻度与标定出来的延迟):
-//    收敛带宽 wn 由标定延迟 L 自动导出 (wn=(90°−PM)π/180/L), 阻尼比/前馈增益/
-//    CUSUM 与 â 通道参数均给出物理出处; 跟踪滤波器增益、触发键位与接管保持窗
-//    同在这里。各常量的推导与调整指引见 AGENTS.md "Tuning" 与
-//    arena/laws/ff_pi_acc.py。
+//  control.h — kf_iu 控制律与跟踪器的常数区 (结构参数, 编译期; 律内无手调增益 —
+//    人手输入只有 core/state.h 的速度刻度与标定出来的延迟):
+//    延迟带输入不确定度 Kalman 跟踪器 + 弹道-Smith 极点配置 PI + type-2
+//    速度前馈。收敛带宽 wn 由标定延迟 L 自动导出 (wn=(90°−PM)π/180/L)。
+//    各常量的推导与调整指引见 AGENTS.md 与 arena/laws/kf_iu.py。
 // ============================================================================
 
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 
-// ========================= 跟踪滤波器 (Smith 预测器, dt 归一) =========================
-const float PRED_ALPHA0   = 0.50f;                   // 位置增益 @120fps; 实际 α=ALPHA0·dt/DT0 (帧率无关)
-const float PRED_ALPHA_MAX = 0.90f;                  // α 饱和上限 (AGENTS 伪码 α=min(.9,·)): 帧率高于参考时
-                                                     //   增益不再随 dt 归一比线性上涨
-const float PRED_BETA0    = 0.03f;                   // 速度增益 @120fps; 实际 β=BETA0·dt/DT0 (0.03 = 失配带边缘余量)
-const float PRED_BETA_MAX  = 0.60f;                  // β 饱和上限 (AGENTS 伪码 β=min(.6,·)); 重建旗标保持
-                                                     //   时长的分母以同一上限封顶 — 两处必须同值
-const float PRED_L_COMP   = 1.10f;                   // Smith 过补偿系数 (>1 帮欠补偿侧 L真>L̂, 危险方向)
-const float PRED_DT0      = 1000.0f / 120.0f;        // 增益归一参考帧周期
-const float TRACK_JUMP_GATE = 100.0f;                // 创新超此值 → 重置滤波器
-const float TARGET_STALE_MS = 200.0f;                // 目标超时 → 暂停自瞄
+// ========================= 跟踪器与延迟带输入不确定度 (kf_iu) =========================
+constexpr float KFIU_DT0           = 1000.0f / 120.0f; // 标称帧间隔 (120fps 基准, ms)
+constexpr float TRACK_JUMP_GATE    = 100.0f;           // 创新超此值 → 重置滤波器 (px)
+constexpr float TARGET_STALE_MS    = 200.0f;           // 目标超时 → 暂停自瞄 (ms)
+constexpr float KFIU_CTRL_FRAME_MARGIN = 0.50f;        // 控制/Smith 预测侧物理半帧余量 (L_ctrl = L + 0.5·frame_dt, 对齐帧边界采样不确定度)
+constexpr float KFIU_BAND_FRAC     = 0.60f;            // 标定延迟先验半宽 ±60%·L̂ (覆盖 L20–80 宽延迟带)
+constexpr float KFIU_U_SCALE       = 0.50f;            // 输入不确定度方差系数 0.5·B_L² (双端点半幅方差)
+constexpr int   KFIU_SCAN_STEPS    = 12;               // 带内位移扫描网格分辨率 (13 抽头, 步长 0.1·L̂)
+constexpr float KFIU_Q_V           = 2.0e-4f;          // 基线平滑加速度过程噪声 std (px/ms²)
+constexpr float KFIU_NIS_THR       = 9.0f;             // 统计常数: 1 自由度 3σ 卡方门限 (3² = 9)
+constexpr float KFIU_SUR_SIGMA     = 2.0f;             // 统计常数: 单帧反向惊讶门限 (2σ)
+constexpr float KFIU_NOISE_STD     = 0.50f;            // 标称测量噪声先验 (px/轴)
+constexpr float KFIU_R_EMA_TAU     = 150.0f;           // 在线一阶差分噪声 EMA 时间常数 (ms)
+constexpr float KFIU_R_DEAD_MULT   = 4.0f;             // 在线 R 死区倍率 (2·noise_std)² / noise_std²
+constexpr float KFIU_R_MAX         = 25.0f;            // 在线 R_est 上界 (px², σ ≤ 5 px)
+constexpr double KFIU_SQRT_4_OVER_PI = 1.1283791670955126; // √(4/π) = E[|N(0, 2σ²)|] / σ
 
-// ========================= 控制律: 极点配置 PI + type-2 速度前馈 (ff_pi_acc) =========================
-//  带宽由标定延迟 L 导出 (免手调); 前馈补跟踪速度; 方向矛盾 CUSUM 告警时该轴
-//  v̂ 归零重拉 (变向/急停复用阶跃响应)。详见 arena/laws/ff_pi_acc.py 与 AGENTS.md。
-const float FF_PM_DEG   = 50.0f;                     // 相位裕度: wn=(90°−PM)π/180/L (失配带 L20–80 全过的最快设计点)
-const float FF_ZETA     = 1.0f;                      // 收敛阻尼比 (临界阻尼, 无过冲)
-const float FF_GAIN_VAL = 1.0f;                      // 速度前馈增益: =1 是匀速目标零拖尾的精确开环指令
-const float FF_I_GATE   = 8.0f;                      // 收敛区门控 / I 距离衰减尺度 (px)
-const float FF_I_FRAC   = 1.0f;                      // 积分限幅 = I_FRAC×max_v/Ki
-// CUSUM 参数 (均为 σ 倍数, 无量纲 — Page 序贯变化检测): K 漂移 0.5σ,
-// C 单帧增量上限 3σ (拒后坐力式单帧踢脚), H 告警 9σ (同号持续 ~2 帧触发)
-const float CUSUM_K = 0.5f;
-const float CUSUM_C = 3.0f;
-const float CUSUM_H = 9.0f;
-// â 加速度偏差补偿通道 (创新均值反演, 修 α-β 对匀加速目标的结构滞后; 依据详见
-//   arena/laws/ff_pi_acc.py — 无加速时 â≡0, 指令流与纯 PI+FF 逐位一致):
-const float ACC_SIG_CLIP_K = 2.0f;   // 清洗创新 Huber 截断 (σ̂_r 倍数, M-estimator 标准断点)
-const float ACC_TAU_L      = 4.0f;   // ȳ EMA 记忆 = ACC_TAU_L·L̂ (须 >> CUSUM 告警延迟, << 加速段时长)
-const float ACC_RB_HOLD_N  = 1.5f;   // 重建旗标最短保持 = N·(T/β) (α-β 速度估计自身时间常数)
-const float ACC_OW_ACTIV_K = 2.0f;   // 自身活动门限 θ_a = max_v/(K·L̂) (K 个延迟窗走完速度帽算剧烈)
-const float ACC_SNR        = 10.0f;  // â 显著性地板倍数 (盖过失配带相关 dither 噪声驱动的均值游走)
+// ========================= 控制律: 弹道-Smith 极点配置 PI + type-2 前馈 =========================
+//  带宽由标定延迟 L 导出 (免手调); 远场全速弹道逼近, 边界层平滑过渡至临界阻尼 PI;
+//  前馈补跟踪速度并受间隙衰减与单帧反向惊讶门控。详见 arena/laws/kf_iu.py 与 AGENTS.md。
+constexpr float KFIU_PM_DEG        = 50.0f;            // 相位裕度设计选择 (°): wn=(90°−PM)π/180/L
+constexpr float KFIU_ZETA          = 1.0f;             // 临界阻尼比 (Kp = 2ζ·wn, Ki = wn²)
+constexpr float KFIU_BRAKE_FACTOR  = 1.0f;             // 物理制动距离 = Vmax·L̂
+constexpr float KFIU_BOUND_FRAC    = 0.20f;            // 弹道↔收敛边界层比例 (0.20·brake_dist)
+constexpr float KFIU_I_GATE        = 8.0f;             // 积分距离门标尺 (px)
 
 // ========================= 开火期瞄准框 (软死区) =========================
 // 后坐力在屏幕上是每发一个阶跃 (瞄准点被推下 K px, 间隔 T)。点瞄准把每一发当
@@ -125,10 +118,30 @@ const int KEEP_ALIVE_MS = 200;                       // 松开触发键后保持
 //   取 120 = 便于读的整百值 (选择规则); 它不参与"追不追得上"的约束 (那是 -x 的活)。
 const int CMD_COUNT_CLAMP = 120;
 
+// 跨拍控制状态 (支持单测/模式复位)
+struct ControlState {
+    std::chrono::steady_clock::time_point last_press{};
+    float rem_x = 0.0f, rem_y = 0.0f;
+    float int_x = 0.0f, int_y = 0.0f;
+    uint32_t seen_clear_seq[2] = {0, 0};
+    bool initialized = false;
+    void reset() {
+        last_press = std::chrono::steady_clock::time_point{};
+        rem_x = rem_y = 0.0f;
+        int_x = int_y = 0.0f;
+        seen_clear_seq[0] = seen_clear_seq[1] = 0;
+        initialized = false;
+    }
+};
+
+extern ControlState g_control_state;
+void control_reset();
+
 // 控制拍 (周期 TICK_MS): 把自瞄指令 (counts) 与标定激励序列合成进 HID 报文的
-//  位移字节; 纯透传 (-a n / 热参 aim=0) 时不注入。cam_fps 用于丢帧期前馈衰减的
-//  时间尺度, rpt 为 HID_REPORT_LEN 字节报文缓冲 (只改写位移字节)。
-void control_apply(int cam_fps, uint8_t* rpt, int16_t real_x, int16_t real_y);
+//  位移字节; 纯透传 (-a n / 热参 aim=0) 时不注入。cam_fps 用于预测半帧余量与
+//  丢帧期前馈衰减的时间尺度, rpt 为 HID_REPORT_LEN 字节报文缓冲 (只改写位移字节)。
+void control_apply(int cam_fps, uint8_t* rpt, int16_t real_x, int16_t real_y,
+                   std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 // pad 输出模式的律入口 (与 control_apply 同一份律数学, 逐句一致; 指标去向不同:
 //  hid 量化成 counts 写报文位移字节, pad 交付期望速度 px/ms 由合并层换算成摇杆
@@ -137,4 +150,5 @@ void control_apply(int cam_fps, uint8_t* rpt, int16_t real_x, int16_t real_y);
 //  惰性)。速度帽逐轴取 min(热参 x, 该轴有效满偏屏速 A_eff/1000): 注入打到该轴
 //  满偏即该轴行程上限 (hid 两轴同为热参 x, 算式与单帽逐位相同)。返回注入门
 //  (接管开 × 触发保持窗内)。
-bool control_apply_pad(int cam_fps, uint16_t btns, float& out_vx, float& out_vy);
+bool control_apply_pad(int cam_fps, uint16_t btns, float& out_vx, float& out_vy,
+                       std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
